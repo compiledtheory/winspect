@@ -13,13 +13,15 @@ function Resolve-FsPath {
 function Read-JsonFile {
     param([string]$Path)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
-    return ([System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
+    $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    return ($raw | ConvertFrom-Json)
 }
 
 function Write-Utf8Json {
     param(
         [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)]$InputObject,
+        [Parameter(Mandatory)][AllowEmptyCollection()]$InputObject,
         [int]$Depth = 7
     )
     $resolved = Resolve-FsPath $Path
@@ -27,7 +29,7 @@ function Write-Utf8Json {
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
-    $json = $InputObject | ConvertTo-Json -Depth $Depth -ErrorAction Stop
+    $json = ConvertTo-Json -InputObject $InputObject -Depth $Depth -ErrorAction Stop
     [System.IO.File]::WriteAllText($resolved, [string]$json, (New-Object System.Text.UTF8Encoding($false)))
     return $resolved
 }
@@ -35,7 +37,7 @@ function Write-Utf8Json {
 function Write-AtomicJson {
     param(
         [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)]$InputObject,
+        [Parameter(Mandatory)][AllowEmptyCollection()]$InputObject,
         [int]$Depth = 8
     )
     $resolved = Resolve-FsPath $Path
@@ -46,7 +48,7 @@ function Write-AtomicJson {
     $tmp = "$resolved.tmp.$PID"
     $bak = "$resolved.bak"
     try {
-        $json = $InputObject | ConvertTo-Json -Depth $Depth -ErrorAction Stop
+        $json = ConvertTo-Json -InputObject $InputObject -Depth $Depth -ErrorAction Stop
         [System.IO.File]::WriteAllText($tmp, [string]$json, (New-Object System.Text.UTF8Encoding($false)))
         if (Test-Path -LiteralPath $resolved) {
             [System.IO.File]::Replace($tmp, $resolved, $bak, $true)
@@ -63,6 +65,22 @@ function Write-AtomicJson {
         throw
     }
     return $resolved
+}
+
+function Test-AuditOnlyMode {
+    param([string]$Value = $env:WINSPECT_AUDIT_ONLY)
+    if ($null -eq $Value) { return $false }
+    $norm = $Value.Trim().ToLowerInvariant()
+    if ($norm -eq '') { return $false }
+    if ($norm -in @('0', 'false', 'no', 'off')) { return $false }
+    return $true
+}
+
+function Assert-NotAuditOnly {
+    param([string]$Action = 'this action')
+    if (Test-AuditOnlyMode) {
+        throw "Blocked by WINSPECT_AUDIT_ONLY guard: $Action is not permitted in audit-only mode."
+    }
 }
 
 function Import-SectionJson {
@@ -89,22 +107,40 @@ function Import-SectionJson {
 function Get-LocalMachineIdentity {
     $cs = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
     $sid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+    $uuid = $null
+    if ($cs -and $cs.UUID) {
+        $rawUuid = ([string]$cs.UUID).Trim()
+        $stripped = ($rawUuid -replace '[-\s{}]', '').ToUpperInvariant()
+        if ($stripped -and $stripped -notmatch '^(0+|F+)$') {
+            $uuid = $rawUuid
+        }
+    }
     return [PSCustomObject]@{
         hostname  = $env:COMPUTERNAME
-        bios_uuid = if ($cs -and $cs.UUID) { [string]$cs.UUID } else { $null }
+        bios_uuid = $uuid
         user_sid  = [string]$sid
     }
 }
 
 function Get-ChromiumBrowserPaths {
-    return @(
-        [PSCustomObject]@{ Name = 'Chrome';  Root = "$env:LOCALAPPDATA\Google\Chrome\User Data" }
-        [PSCustomObject]@{ Name = 'Edge';    Root = "$env:LOCALAPPDATA\Microsoft\Edge\User Data" }
-        [PSCustomObject]@{ Name = 'Brave';   Root = "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data" }
-        [PSCustomObject]@{ Name = 'Vivaldi'; Root = "$env:LOCALAPPDATA\Vivaldi\User Data" }
-        [PSCustomObject]@{ Name = 'Opera';   Root = "$env:APPDATA\Opera Software\Opera Stable" }
-        [PSCustomObject]@{ Name = 'OperaGX'; Root = "$env:APPDATA\Opera Software\Opera GX Stable" }
-    )
+    $localApp = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
+    $roamingApp = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+    $paths = @()
+    if (-not [string]::IsNullOrWhiteSpace($localApp)) {
+        $paths += @(
+            [PSCustomObject]@{ Name = 'Chrome';  Root = (Join-Path $localApp 'Google\Chrome\User Data') }
+            [PSCustomObject]@{ Name = 'Edge';    Root = (Join-Path $localApp 'Microsoft\Edge\User Data') }
+            [PSCustomObject]@{ Name = 'Brave';   Root = (Join-Path $localApp 'BraveSoftware\Brave-Browser\User Data') }
+            [PSCustomObject]@{ Name = 'Vivaldi'; Root = (Join-Path $localApp 'Vivaldi\User Data') }
+        )
+    }
+    if (-not [string]::IsNullOrWhiteSpace($roamingApp)) {
+        $paths += @(
+            [PSCustomObject]@{ Name = 'Opera';   Root = (Join-Path $roamingApp 'Opera Software\Opera Stable') }
+            [PSCustomObject]@{ Name = 'OperaGX'; Root = (Join-Path $roamingApp 'Opera Software\Opera GX Stable') }
+        )
+    }
+    return $paths
 }
 
 function Get-RunKeyLocations {

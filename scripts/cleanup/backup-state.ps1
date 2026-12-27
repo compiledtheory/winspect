@@ -19,10 +19,35 @@ if ($env:WINSPECT_AUDIT_ONLY -eq '1') {
     exit 2
 }
 
+if (-not $BackupRoot -or -not $BackupRoot.Trim()) {
+    Write-Output "[ERROR] BackupRoot could not be resolved (Desktop folder unavailable). Pass -BackupRoot explicitly."
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $BackupRoot)) {
+    try {
+        New-Item -Path $BackupRoot -ItemType Directory -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Output "[ERROR] Failed to create BackupRoot '$BackupRoot': $($_.Exception.Message)"
+        exit 1
+    }
+}
+
+# Low disk space check (require at least 5 MB free on target drive)
+try {
+    $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($BackupRoot))
+    if ($driveRoot -and $driveRoot -match '^[A-Za-z]:\\$') {
+        $di = New-Object IO.DriveInfo($driveRoot)
+        if ($di.IsReady -and $di.AvailableFreeSpace -lt 5MB) {
+            Write-Output ("[ERROR] Insufficient free disk space on {0} ({1} MB available; need at least 5 MB)." -f $driveRoot, [math]::Round($di.AvailableFreeSpace/1MB, 1))
+            exit 1
+        }
+    }
+} catch {}
+
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $outFile = Join-Path $BackupRoot "SystemStateBackup_$stamp.json"
 
-$services = Get-CimInstance Win32_Service | Select-Object Name, DisplayName, StartMode, State
+$services = @(Get-CimInstance Win32_Service | Select-Object Name, DisplayName, StartMode, State)
 $runKeys = @{}
 @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
   'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
@@ -47,10 +72,13 @@ try {
     }
 } catch {}
 
+$machineUuid = $null
+try { $machineUuid = (Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop).UUID } catch {}
+
 $snapshot = [PSCustomObject]@{
     Timestamp           = (Get-Date).ToString('o')
     Computer            = $env:COMPUTERNAME
-    MachineUuid         = (Get-CimInstance Win32_ComputerSystemProduct).UUID
+    MachineUuid         = $machineUuid
     User                = $env:USERNAME
     DefenderPreferences = $defenderPrefs
     Services            = $services

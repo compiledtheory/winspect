@@ -43,6 +43,7 @@ function Get-LogEventResult {
     param(
         [string]$LogName,
         [int[]]$Ids,
+        [string]$FilterXPath,
         [int]$MaxEvents = 200
     )
     $meta = [PSCustomObject]@{
@@ -51,29 +52,45 @@ function Get-LogEventResult {
         end_time    = $endTime.ToString('yyyy-MM-dd HH:mm')
         status      = 'Inspected'
         events_read = 0
+        capped      = $false
         error       = ''
     }
-    try {
-        $evts = @(Get-WinEvent -FilterHashtable @{
-            LogName   = $LogName
-            Id        = $Ids
-            StartTime = $startTime
-            EndTime   = $endTime
-        } -MaxEvents $MaxEvents -ErrorAction Stop)
-        $meta.events_read = $evts.Count
+    $logInfo = Get-WinEvent -ListLog $LogName -ErrorAction SilentlyContinue
+    if ($logInfo -and -not $logInfo.IsEnabled) {
+        $meta.status = 'Unavailable'
+        $meta.error  = 'Event log is disabled'
         [void]$inspectedLogs.Add($meta)
-        return [PSCustomObject]@{ ok = $true; events = $evts; error = '' }
+        return [PSCustomObject]@{ ok = $false; events = @(); capped = $false; error = $meta.error }
+    }
+    try {
+        if ($FilterXPath) {
+            $evts = @(Get-WinEvent -LogName $LogName -FilterXPath $FilterXPath -MaxEvents $MaxEvents -ErrorAction Stop)
+        } else {
+            $evts = @(Get-WinEvent -FilterHashtable @{
+                LogName   = $LogName
+                Id        = $Ids
+                StartTime = $startTime
+                EndTime   = $endTime
+            } -MaxEvents $MaxEvents -ErrorAction Stop)
+        }
+        $isCapped = ($evts.Count -ge $MaxEvents)
+        $meta.events_read = $evts.Count
+        $meta.capped = $isCapped
+        if ($isCapped) { $meta.status = 'Inspected (capped)' }
+        [void]$inspectedLogs.Add($meta)
+        return [PSCustomObject]@{ ok = $true; events = $evts; capped = $isCapped; error = '' }
     } catch {
+        $fqid = [string]$_.FullyQualifiedErrorId
         $msg = $_.Exception.Message.Trim()
-        if ($msg -match 'No events were found|Nie znaleziono') {
+        if ($fqid -like 'NoMatchingEventsFound*' -or $msg -match 'No events were found|Nie znaleziono') {
             $meta.status = 'Inspected (0 matches)'
             [void]$inspectedLogs.Add($meta)
-            return [PSCustomObject]@{ ok = $true; events = @(); error = '' }
+            return [PSCustomObject]@{ ok = $true; events = @(); capped = $false; error = '' }
         }
         $meta.status = 'Unavailable'
         $meta.error  = $msg
         [void]$inspectedLogs.Add($meta)
-        return [PSCustomObject]@{ ok = $false; events = @(); error = $msg }
+        return [PSCustomObject]@{ ok = $false; events = @(); capped = $false; error = $msg }
     }
 }
 
@@ -86,6 +103,13 @@ function Get-XmlDataField($Event, [string]$FieldName) {
     return ''
 }
 
+function Format-EventDetail([string]$BaseDetail, [int]$Count, [bool]$Capped) {
+    $d = $BaseDetail
+    if ($Capped) { $d += ' [capped at query limit]' }
+    if ($Count -eq 0) { $d += ' (0 events cannot distinguish audit policy off vs none occurred)' }
+    return $d
+}
+
 function Add-SecCategory([string]$Name, [string]$LogName, [string]$Status, [Nullable[int]]$Count, [string]$Detail = '') {
     [void]$categories.Add([PSCustomObject]@{
         category = $Name
@@ -96,41 +120,63 @@ function Add-SecCategory([string]$Name, [string]$LogName, [string]$Status, [Null
     })
 }
 
-# --- 1. Security Log Events ---
+# --- 1. Security Log Events (queried per ID so high-volume 4624/4672 do not drown out 4625/4740/4720) ---
 $secLog = 'Security'
-$secRes = Get-LogEventResult -LogName $secLog -Ids @(4624, 4625, 4672, 4720, 4740) -MaxEvents 400
-if (-not $secRes.ok) {
-    foreach ($nm in @('Failed Logons (4625)', 'Successful Remote Logons (4624)', 'Account Lockouts (4740)', 'New Local Accounts (4720)', 'Privilege Assignments (4672)')) {
-        Add-SecCategory $nm $secLog 'Unavailable' $null $secRes.error
-    }
+$startUtc = $startTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+$endUtc   = $endTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+$remoteXPath = "*[System[(EventID=4624) and TimeCreated[@SystemTime>='$startUtc' and @SystemTime<='$endUtc']] and EventData[Data[@Name='LogonType']='3' or Data[@Name='LogonType']='10']]"
+
+$res4625 = Get-LogEventResult -LogName $secLog -Ids @(4625) -MaxEvents 200
+$res4624 = Get-LogEventResult -LogName $secLog -FilterXPath $remoteXPath -MaxEvents 200
+$res4740 = Get-LogEventResult -LogName $secLog -Ids @(4740) -MaxEvents 100
+$res4720 = Get-LogEventResult -LogName $secLog -Ids @(4720) -MaxEvents 100
+$res4672 = Get-LogEventResult -LogName $secLog -Ids @(4672) -MaxEvents 100
+
+if (-not $res4625.ok) {
+    Add-SecCategory 'Failed Logons (4625)' $secLog 'Unavailable' $null $res4625.error
 } else {
-    $allSec = $secRes.events
-    $failedLogons = @($allSec | Where-Object { $_.Id -eq 4625 })
-    $remoteLogons = @($allSec | Where-Object {
-        $_.Id -eq 4624 -and ((Get-XmlDataField $_ 'LogonType') -in @('3', '10'))
-    })
-    $lockouts     = @($allSec | Where-Object { $_.Id -eq 4740 })
-    $newAccounts  = @($allSec | Where-Object { $_.Id -eq 4720 })
-    $privAssign   = @($allSec | Where-Object { $_.Id -eq 4672 })
-
-    Add-SecCategory 'Failed Logons (4625)' $secLog ($(if ($failedLogons.Count -ge 5) { 'Warn' } else { 'OK' })) $failedLogons.Count 'Check for brute-force or mistyped creds'
-    Add-SecCategory 'Successful Remote Logons (4624)' $secLog ($(if ($remoteLogons.Count -gt 0) { 'Info' } else { 'OK' })) $remoteLogons.Count 'LogonType 3 (Network) or 10 (RDP)'
-    Add-SecCategory 'Account Lockouts (4740)' $secLog ($(if ($lockouts.Count -gt 0) { 'Warn' } else { 'OK' })) $lockouts.Count 'Locked out user accounts'
-    Add-SecCategory 'New Local Accounts (4720)' $secLog ($(if ($newAccounts.Count -gt 0) { 'Warn' } else { 'OK' })) $newAccounts.Count 'Newly created local user accounts'
-    Add-SecCategory 'Privilege Assignments (4672)' $secLog 'Info' $privAssign.Count 'Special privileges assigned at logon (includes normal admin/SYSTEM)'
-
-    foreach ($e in ($failedLogons | Select-Object -First $MaxPerCategory)) {
+    $c = $res4625.events.Count
+    Add-SecCategory 'Failed Logons (4625)' $secLog ($(if ($c -ge 5) { 'Warn' } else { 'OK' })) $c (Format-EventDetail 'Check for brute-force or mistyped creds' $c $res4625.capped)
+    foreach ($e in ($res4625.events | Select-Object -First $MaxPerCategory)) {
         [void]$recentEvents.Add([PSCustomObject]@{ time = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm'); log = $secLog; id = 4625; type = 'Failed Logon'; detail = "User=$(Get-XmlDataField $e 'TargetUserName') IP=$(Get-XmlDataField $e 'IpAddress')" })
     }
-    foreach ($e in ($remoteLogons | Select-Object -First $MaxPerCategory)) {
+}
+
+if (-not $res4624.ok) {
+    Add-SecCategory 'Successful Remote Logons (4624)' $secLog 'Unavailable' $null $res4624.error
+} else {
+    $c = $res4624.events.Count
+    Add-SecCategory 'Successful Remote Logons (4624)' $secLog ($(if ($c -gt 0) { 'Info' } else { 'OK' })) $c (Format-EventDetail 'LogonType 3 (Network) or 10 (RDP)' $c $res4624.capped)
+    foreach ($e in ($res4624.events | Select-Object -First $MaxPerCategory)) {
         [void]$recentEvents.Add([PSCustomObject]@{ time = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm'); log = $secLog; id = 4624; type = 'Remote Logon'; detail = "User=$(Get-XmlDataField $e 'TargetUserName') Type=$(Get-XmlDataField $e 'LogonType') IP=$(Get-XmlDataField $e 'IpAddress')" })
     }
-    foreach ($e in ($lockouts | Select-Object -First $MaxPerCategory)) {
+}
+
+if (-not $res4740.ok) {
+    Add-SecCategory 'Account Lockouts (4740)' $secLog 'Unavailable' $null $res4740.error
+} else {
+    $c = $res4740.events.Count
+    Add-SecCategory 'Account Lockouts (4740)' $secLog ($(if ($c -gt 0) { 'Warn' } else { 'OK' })) $c (Format-EventDetail 'Locked out user accounts' $c $res4740.capped)
+    foreach ($e in ($res4740.events | Select-Object -First $MaxPerCategory)) {
         [void]$recentEvents.Add([PSCustomObject]@{ time = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm'); log = $secLog; id = 4740; type = 'Lockout'; detail = "User=$(Get-XmlDataField $e 'TargetUserName')" })
     }
-    foreach ($e in ($newAccounts | Select-Object -First $MaxPerCategory)) {
+}
+
+if (-not $res4720.ok) {
+    Add-SecCategory 'New Local Accounts (4720)' $secLog 'Unavailable' $null $res4720.error
+} else {
+    $c = $res4720.events.Count
+    Add-SecCategory 'New Local Accounts (4720)' $secLog ($(if ($c -gt 0) { 'Warn' } else { 'OK' })) $c (Format-EventDetail 'Newly created local user accounts' $c $res4720.capped)
+    foreach ($e in ($res4720.events | Select-Object -First $MaxPerCategory)) {
         [void]$recentEvents.Add([PSCustomObject]@{ time = $e.TimeCreated.ToString('yyyy-MM-dd HH:mm'); log = $secLog; id = 4720; type = 'New Account'; detail = "User=$(Get-XmlDataField $e 'TargetUserName') By=$(Get-XmlDataField $e 'SubjectUserName')" })
     }
+}
+
+if (-not $res4672.ok) {
+    Add-SecCategory 'Privilege Assignments (4672)' $secLog 'Unavailable' $null $res4672.error
+} else {
+    $c = $res4672.events.Count
+    Add-SecCategory 'Privilege Assignments (4672)' $secLog 'Info' $c (Format-EventDetail 'Special privileges assigned at logon (includes normal admin/SYSTEM)' $c $res4672.capped)
 }
 
 # --- 2. Windows Defender Detections ---
@@ -139,7 +185,8 @@ $defRes = Get-LogEventResult -LogName $defLog -Ids @(1006, 1007, 1008, 1015, 111
 if (-not $defRes.ok) {
     Add-SecCategory 'Defender Detections' $defLog 'Unavailable' $null $defRes.error
 } else {
-    Add-SecCategory 'Defender Detections' $defLog ($(if ($defRes.events.Count -gt 0) { 'Warn' } else { 'OK' })) $defRes.events.Count 'IDs 1006/1007/1008/1015/1116/1117'
+    $c = $defRes.events.Count
+    Add-SecCategory 'Defender Detections' $defLog ($(if ($c -gt 0) { 'Warn' } else { 'OK' })) $c (Format-EventDetail 'IDs 1006/1007/1008/1015/1116/1117' $c $defRes.capped)
     foreach ($e in ($defRes.events | Select-Object -First $MaxPerCategory)) {
         $msg = (([string]$e.Message) -replace '\s+', ' ').Trim()
         if ($msg.Length -gt 140) { $msg = $msg.Substring(0, 140) + '...' }
@@ -153,7 +200,8 @@ $fwRes = Get-LogEventResult -LogName $fwLog -Ids @(2004, 2005, 2006, 2033, 2052)
 if (-not $fwRes.ok) {
     Add-SecCategory 'Firewall Changes' $fwLog 'Unavailable' $null $fwRes.error
 } else {
-    Add-SecCategory 'Firewall Changes' $fwLog ($(if ($fwRes.events.Count -gt 0) { 'Info' } else { 'OK' })) $fwRes.events.Count 'Rule add/modify/delete events (2004-2006, 2033, 2052)'
+    $c = $fwRes.events.Count
+    Add-SecCategory 'Firewall Changes' $fwLog ($(if ($c -gt 0) { 'Info' } else { 'OK' })) $c (Format-EventDetail 'Rule add/modify/delete events (2004-2006, 2033, 2052)' $c $fwRes.capped)
     foreach ($e in ($fwRes.events | Select-Object -First $MaxPerCategory)) {
         $msg = (([string]$e.Message) -replace '\s+', ' ').Trim()
         if ($msg.Length -gt 140) { $msg = $msg.Substring(0, 140) + '...' }

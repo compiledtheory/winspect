@@ -53,6 +53,11 @@ if ($RequireApprovedPlan -or $ManifestPath) {
     }
     try {
         $verifyOut = & $mmScript -Action verify -ManifestPath $ManifestPath
+        $verifyExit = $LASTEXITCODE
+        if ($verifyExit -and $verifyExit -ne 0) {
+            Write-Output "[ERROR] [APPROVAL-GATE] manage-manifest.ps1 exited with code $verifyExit for: $ManifestPath"
+            exit 2
+        }
         if ($verifyOut -notmatch 'Approved=True') {
             Write-Output "[ERROR] [APPROVAL-GATE] Manifest plan is not approved: $ManifestPath"
             exit 2
@@ -111,8 +116,8 @@ function Resolve-ExclusionList {
 
     foreach ($entry in $combined) {
         if ($null -eq $entry) { continue }
-        # Reject control characters (e.g. NUL, CR, LF inside a single token)
-        if ($entry -match '[\x00-\x08\x0B\x0C\x0E-\x1F]') {
+        # Reject control characters (e.g. NUL, CR, LF inside a single token; allow horizontal tab \x09)
+        if ($entry -match '[\x00-\x08\x0A-\x1F]') {
             throw "INVALID_EXCLUDE_INPUT: Exclusion entry contains invalid control characters."
         }
         # Strip matching surrounding quotes around an entire entry (e.g. "OneNote, Xbox") before splitting on commas
@@ -380,7 +385,58 @@ function Invoke-Step($Label, [scriptblock]$Action) {
     & $Action
 }
 
+$script:ProtectedServices = @(
+    'WinDefend','WdNisSvc','Sense','wuauserv','BITS','CryptSvc','TrustedInstaller',
+    'RpcSs','DcomLaunch','EventLog','Schedule','BFE','MpsSvc','Dhcp','Dnscache',
+    'NlaSvc','nsi','LanmanWorkstation','LSM','SamSs','PlugPlay','Power','ProfSvc',
+    'UserManager','Winmgmt','FontCache'
+)
+
+$script:ProtectedUwpPatterns = @(
+    '^Microsoft\.WindowsStore$',
+    '^Microsoft\.WindowsCalculator$',
+    '^Microsoft\.Windows\.Photos$',
+    '^Microsoft\.Paint$',
+    '^Microsoft\.MSPaint$',
+    '^Microsoft\.ScreenSketch$',
+    '^Microsoft\.WindowsCamera$',
+    '^Microsoft\.MicrosoftStickyNotes$',
+    '^Microsoft\.DesktopAppInstaller$',
+    '^Microsoft\.VCLibs\.',
+    '^Microsoft\.NET\.Native\.',
+    '^Microsoft\.UI\.Xaml\.',
+    '^Microsoft\.WebView2',
+    '^Microsoft\.SecHealthUI$',
+    '^Microsoft\.Windows\.SecHealthUI$',
+    '^Windows\.CBSPreview$',
+    '^Microsoft\.WindowsNotepad$',
+    '^Microsoft\.WindowsTerminal$',
+    '^Microsoft\.WindowsSoundRecorder$',
+    '^Microsoft\.HEIFImageExtension$',
+    '^Microsoft\.VP9VideoExtensions$',
+    '^Microsoft\.WebMediaExtensions$',
+    '^Microsoft\.WebpImageExtension$',
+    '^Microsoft\.AV1VideoExtension$'
+)
+
+function Test-IsProtectedService([string]$Name) {
+    if (-not $Name) { return $false }
+    return ($script:ProtectedServices -icontains $Name.Trim())
+}
+
+function Test-IsProtectedUwp([string]$Name) {
+    if (-not $Name) { return $false }
+    $base = $Name.Trim() -replace '_[a-z0-9]{13}$', ''
+    foreach ($rx in $script:ProtectedUwpPatterns) {
+        if ($base -match $rx) { return $true }
+    }
+    return $false
+}
+
 function Stop-AndDisableService($Name) {
+    if (Test-IsProtectedService -Name $Name) {
+        Write-Output "[KEEP] Service $Name (protected)"; return
+    }
     $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
     if (Test-IsExcluded -Name $Name -Category 'Service') {
         Write-Output "[KEEP] Service $Name (excluded)"; return
@@ -408,10 +464,27 @@ function Stop-AndDisableService($Name) {
 }
 
 function Invoke-UninstallerWithTimeout($Name, $File, $Arguments, $Sec = $TimeoutSeconds) {
-    if ($File -ne 'msiexec.exe' -and -not (Test-Path $File)) { return }
+    if (-not $File) { return }
+    if ($File -ne 'msiexec.exe' -and -not (Test-Path -LiteralPath $File)) { return }
+    if (-not $Sec -or $Sec -lt 1) { $Sec = 90 }
     Invoke-Step "Uninstall $Name ($File $Arguments)" {
         Write-Output "[RUN]  $Name"
-        $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden
+        try {
+            $startParams = @{
+                FilePath    = $File
+                PassThru    = $true
+                WindowStyle = 'Hidden'
+                ErrorAction = 'Stop'
+            }
+            if ($Arguments -and $Arguments.Trim().Length -gt 0) {
+                $startParams['ArgumentList'] = $Arguments
+            }
+            $p = Start-Process @startParams
+        } catch {
+            $script:CleanupErrors.Add("Uninstaller failed to start: $Name ($($_.Exception.Message))")
+            Write-Output "[ERR]  $Name (failed to start: $($_.Exception.Message))"
+            return
+        }
         if (-not $p) {
             $script:CleanupErrors.Add("Uninstaller failed to start: $Name")
             Write-Output "[ERR]  $Name (failed to start)"
@@ -423,7 +496,10 @@ function Invoke-UninstallerWithTimeout($Name, $File, $Arguments, $Sec = $Timeout
                 $script:CleanupErrors.Add("Uninstaller non-zero exit: $Name (exit $($p.ExitCode))")
             }
         } else {
-            try { $p.Kill() } catch {}
+            try {
+                & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null
+            } catch {}
+            try { if (-not $p.HasExited) { $p.Kill() } } catch {}
             $script:CleanupErrors.Add("Uninstaller timeout: $Name (killed after ${Sec}s)")
             Write-Output "[TIMEOUT] $Name (killed after ${Sec}s)"
         }
@@ -432,7 +508,7 @@ function Invoke-UninstallerWithTimeout($Name, $File, $Arguments, $Sec = $Timeout
 
 function Set-RegDWord($Path, $Name, $Value) {
     Invoke-Step "Set $Path\$Name = $Value" {
-        if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
         Set-ItemProperty -Path $Path -Name $Name -Type DWord -Value $Value
     }
 }
@@ -465,20 +541,32 @@ function Invoke-RegistryUninstalls($Pattern) {
     }
 }
 
+$script:LastUwpRemovedCount = 0
+
 function Remove-UwpList($Names) {
     $count = 0
     foreach ($app in $Names) {
-        if (Test-IsExcluded -Name $app -Category 'UWP') { Write-Output "[KEEP] UWP $app (excluded)"; continue }
-        $pkg = Get-AppxPackage -Name $app -ErrorAction SilentlyContinue
-        if ($pkg) {
-            if (Test-IsExcluded -Name $pkg.PackageFamilyName -Category 'UWP') {
+        if (Test-IsProtectedUwp -Name $app) {
+            Write-Output "[KEEP] UWP $app (protected)"; continue
+        }
+        if (Test-IsExcluded -Name $app -Category 'UWP') {
+            Write-Output "[KEEP] UWP $app (excluded)"; continue
+        }
+        $pkgs = @(Get-AppxPackage -Name $app -ErrorAction SilentlyContinue)
+        foreach ($pkg in $pkgs) {
+            if (-not $pkg) { continue }
+            if ((Test-IsProtectedUwp -Name $pkg.Name) -or (Test-IsProtectedUwp -Name $pkg.PackageFamilyName)) {
+                Write-Output "[KEEP] UWP $($pkg.Name) (protected)"; continue
+            }
+            if ((Test-IsExcluded -Name $pkg.Name -Category 'UWP') -or
+                (Test-IsExcluded -Name $pkg.PackageFamilyName -Category 'UWP')) {
                 Write-Output "[KEEP] UWP $($pkg.Name) [$($pkg.PackageFamilyName)] (excluded)"; continue
             }
-            Invoke-Step "Remove UWP: $app" { $pkg | Remove-AppxPackage }
+            Invoke-Step "Remove UWP: $($pkg.Name)" { $pkg | Remove-AppxPackage }
             $count++
         }
     }
-    return $count
+    $script:LastUwpRemovedCount = $count
 }
 
 # ==============================================================================
@@ -509,7 +597,7 @@ if ($Tier1PUPs) {
     }
 
     Invoke-RegistryUninstalls '^(Restoro|CCleaner|Avast Update Helper|McAfee WebAdvisor|Host App Service|Adobe Flash Player|Adobe AIR|Skype |Amazon 1Button App)'
-    [void](Remove-UwpList @('McAfeeInc.06.McAfeeSecurityAdvisorforLenovo','Amazon.com.Amazon','king.com.CandyCrushSaga','Microsoft.SkypeApp'))
+    Remove-UwpList @('McAfeeInc.06.McAfeeSecurityAdvisorforLenovo','Amazon.com.Amazon','king.com.CandyCrushSaga','Microsoft.SkypeApp')
 }
 
 # ==============================================================================
@@ -532,10 +620,10 @@ if ($Tier2OEM) {
 
     Invoke-RegistryUninstalls '^(Lenovo Vantage Service|Lenovo Solution Center|Lenovo PhoneCompanion|Lenovo Mobile Phone Wireless Import|Lenovo FusionEngine|Metric Collection SDK|CCSDK|UESDK|SHAREit|Dependency Package Update|User Manuals|Instrukcje u\u017Cytkownika)'
 
-    [void](Remove-UwpList @('E046963F.LenovoCompanion','E0469640.DeviceCollaboration','Weather.TheWeatherChannelforLenovo',
+    Remove-UwpList @('E046963F.LenovoCompanion','E0469640.DeviceCollaboration','Weather.TheWeatherChannelforLenovo',
       'CyberLinkCorp.id.PowerDVDforLenovoIdea','AD2F1837.HPPrinterControl','Evernote.Evernote','DailymotionSA.Dailymotion',
       'Facebook.InstagramBeta','FilmOnLiveTVFree.FilmOnLiveTVFree',
-      'TripAdvisorLLC.TripAdvisorHotelsFlightsRestaurants','ZinioLLC.Zinio'))
+      'TripAdvisorLLC.TripAdvisorHotelsFlightsRestaurants','ZinioLLC.Zinio')
 }
 
 # ==============================================================================
@@ -585,7 +673,7 @@ if ($Tier3UWPAndTelemetry) {
           '\Microsoft\Windows\Maps\',
           '\Microsoft\Windows\Windows Error Reporting\',
           '\Microsoft\Windows\CloudExperienceHost\') | ForEach-Object {
-            Get-ScheduledTask -TaskPath $_ | Disable-ScheduledTask | Out-Null
+            Get-ScheduledTask -TaskPath $_ -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
         }
     }
 
@@ -605,8 +693,8 @@ if ($Tier3UWPAndTelemetry) {
         'Microsoft.Reader','Microsoft.OfficePushNotificationUtility',
         'Microsoft.OutlookForWindows','Microsoft.Office.OneNote'
     )
-    $removed = Remove-UwpList $msBloat
-    Write-Output "Removed MS UWP bloat packages: $removed"
+    Remove-UwpList $msBloat
+    Write-Output "Removed MS UWP bloat packages: $script:LastUwpRemovedCount"
 }
 
 # ==============================================================================
@@ -615,25 +703,36 @@ if ($Tier3UWPAndTelemetry) {
 if ($ThrottleDefenderAndHDD) {
     Write-Output "`n=== DEFENDER THROTTLING & TELEMETRY ==="
     Invoke-Step "Throttle Defender background scans (15% CPU, idle-only, no catch-up scans)" {
-        $before = Get-MpPreference
-        Set-MpPreference -ScanAvgCPULoadFactor 15 -ScanOnlyIfIdleEnabled $true -DisableCatchupQuickScan $true -DisableCatchupFullScan $true
-        $after = Get-MpPreference
-        Write-Output ("Defender ScanAvgCPULoadFactor: {0} -> {1} | ScanOnlyIfIdle: {2} -> {3}" -f `
-            $before.ScanAvgCPULoadFactor, $after.ScanAvgCPULoadFactor, `
-            $before.ScanOnlyIfIdleEnabled, $after.ScanOnlyIfIdleEnabled)
-        if ($after.ScanAvgCPULoadFactor -ne 15 -or -not $after.ScanOnlyIfIdleEnabled) {
-            Write-Output "[WARN] One or more Defender preferences did not apply (may be managed by Group Policy or Tamper Protection)."
+        if (-not (Get-Command Set-MpPreference -ErrorAction SilentlyContinue)) {
+            Write-Output "[WARN] Defender cmdlets (Set-MpPreference) not available on this OS/configuration; skipping."
+        } else {
+            $before = Get-MpPreference
+            Set-MpPreference -ScanAvgCPULoadFactor 15 -ScanOnlyIfIdleEnabled $true -DisableCatchupQuickScan $true -DisableCatchupFullScan $true
+            $after = Get-MpPreference
+            Write-Output ("Defender ScanAvgCPULoadFactor: {0} -> {1} | ScanOnlyIfIdle: {2} -> {3}" -f `
+                $before.ScanAvgCPULoadFactor, $after.ScanAvgCPULoadFactor, `
+                $before.ScanOnlyIfIdleEnabled, $after.ScanOnlyIfIdleEnabled)
+            if ($after.ScanAvgCPULoadFactor -ne 15 -or -not $after.ScanOnlyIfIdleEnabled) {
+                Write-Output "[WARN] One or more Defender preferences did not apply (may be managed by Group Policy or Tamper Protection)."
+            }
         }
     }
     Stop-AndDisableService 'DiagTrack'
     Set-RegDWord 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DODownloadMode' 0
 
     # SysMain is workload/hardware-dependent: only auto-disable when a rotational HDD is detected
-    $hasHdd = [bool](Get-PhysicalDisk | Where-Object { $_.MediaType -eq 'HDD' })
+    $hasHdd = $false
+    if (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue) {
+        try {
+            $hasHdd = [bool](Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.MediaType -eq 'HDD' })
+        } catch {
+            $hasHdd = $false
+        }
+    }
     if ($hasHdd) {
         Stop-AndDisableService 'SysMain'
     } else {
-        Write-Output "[KEEP] SysMain preserved (SSD detected; pass -DisableSysMain to override)"
+        Write-Output "[KEEP] SysMain preserved (no HDD detected or unsupported OS; pass -DisableSysMain to override)"
     }
 }
 
@@ -645,9 +744,13 @@ if ($DisableSysMain) {
 if ($RestoreDefenderDefaults) {
     Write-Output "`n=== RESTORING DEFENDER SCAN DEFAULTS ==="
     Invoke-Step "Restore Defender scan defaults (50% CPU, idle-only OFF, catch-up scans ON)" {
-        Set-MpPreference -ScanAvgCPULoadFactor 50 -ScanOnlyIfIdleEnabled $false -DisableCatchupQuickScan $false -DisableCatchupFullScan $false
-        $after = Get-MpPreference
-        Write-Output ("Defender restored: ScanAvgCPULoadFactor={0} | ScanOnlyIfIdle={1}" -f $after.ScanAvgCPULoadFactor, $after.ScanOnlyIfIdleEnabled)
+        if (-not (Get-Command Set-MpPreference -ErrorAction SilentlyContinue)) {
+            Write-Output "[WARN] Defender cmdlets (Set-MpPreference) not available on this OS/configuration; skipping."
+        } else {
+            Set-MpPreference -ScanAvgCPULoadFactor 50 -ScanOnlyIfIdleEnabled $false -DisableCatchupQuickScan $false -DisableCatchupFullScan $false
+            $after = Get-MpPreference
+            Write-Output ("Defender restored: ScanAvgCPULoadFactor={0} | ScanOnlyIfIdle={1}" -f $after.ScanAvgCPULoadFactor, $after.ScanOnlyIfIdleEnabled)
+        }
     }
 }
 
@@ -687,7 +790,10 @@ if ($CleanUpdateCache) {
     Invoke-Step "Stop wuauserv/BITS, clear SoftwareDistribution\Download, restart wuauserv/BITS" {
         $bitsWasRunning = (Get-Service -Name BITS -ErrorAction SilentlyContinue).Status -eq 'Running'
         Stop-Service -Name wuauserv,BITS -Force -ErrorAction SilentlyContinue
-        Get-ChildItem -LiteralPath 'C:\Windows\SoftwareDistribution\Download' -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $dlPath = Join-Path $env:SystemRoot 'SoftwareDistribution\Download'
+        if (Test-Path -LiteralPath $dlPath) {
+            Get-ChildItem -LiteralPath $dlPath -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
         Start-Service -Name wuauserv -ErrorAction SilentlyContinue
         if ($bitsWasRunning) { Start-Service -Name BITS -ErrorAction SilentlyContinue }
     }
@@ -696,7 +802,9 @@ if ($CleanUpdateCache) {
 if ($ClearTemp) {
     Write-Output "`n=== CLEARING STALE %TEMP% FILES ==="
     Invoke-Step "Remove stale files in $env:TEMP" {
-        Get-ChildItem -Path $env:TEMP -Force | Remove-Item -Recurse -Force
+        if ($env:TEMP -and (Test-Path -LiteralPath $env:TEMP)) {
+            Get-ChildItem -LiteralPath $env:TEMP -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

@@ -201,7 +201,7 @@ function Test-OwnedByBrowser([string]$CommandText, [string[]]$AllowedDirs) {
     foreach ($dir in $AllowedDirs) {
         if (-not $dir) { continue }
         $fullDir = [IO.Path]::GetFullPath($dir).TrimEnd('\')
-        $rx = [regex]::Escape($fullDir) + '([\\"]|$)'
+        $rx = '^\s*"?' + [regex]::Escape($fullDir) + '([\\"]|$)'
         if ($expanded -match $rx) {
             return $true
         }
@@ -450,9 +450,27 @@ SECURITY WARNING:
                 continue
             }
             Write-Output "[RUN] Uninstalling $($entry.DisplayName)..."
-            $p = Start-Process -FilePath $exe -ArgumentList $arg -PassThru -WindowStyle Hidden
+            $p = $null
+            try {
+                $startParams = @{
+                    FilePath    = $exe
+                    PassThru    = $true
+                    WindowStyle = 'Hidden'
+                    ErrorAction = 'Stop'
+                }
+                if ($arg -and $arg.Trim().Length -gt 0) {
+                    $startParams['ArgumentList'] = $arg
+                }
+                $p = Start-Process @startParams
+            } catch {
+                [void]$errors.Add("Failed to launch uninstaller for '$($entry.DisplayName)': $($_.Exception.Message)")
+                continue
+            }
             if (-not $p -or -not $p.WaitForExit($TimeoutSeconds * 1000)) {
-                try { $p.Kill() } catch {}
+                if ($p) {
+                    try { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+                    try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+                }
                 [void]$errors.Add("Uninstaller timed out after ${TimeoutSeconds}s for '$($entry.DisplayName)'.")
                 continue
             }

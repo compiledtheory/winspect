@@ -40,6 +40,22 @@ if ($env:WINSPECT_AUDIT_ONLY -eq '1') {
     exit 2
 }
 
+if ($IncludePattern) {
+    try { [void][regex]::new($IncludePattern) } catch {
+        Write-Output "[ERROR] Invalid -IncludePattern regex '$IncludePattern': $($_.Exception.Message)"
+        exit 2
+    }
+}
+if ($ExcludePattern) {
+    try { [void][regex]::new($ExcludePattern) } catch {
+        Write-Output "[ERROR] Invalid -ExcludePattern regex '$ExcludePattern': $($_.Exception.Message)"
+        exit 2
+    }
+}
+if (-not $TimeoutSeconds -or $TimeoutSeconds -lt 10) {
+    $TimeoutSeconds = 600
+}
+
 # 1. Check AC Power status (for Firmware safety guard)
 # Use root\wmi BatteryStatus.PowerOnline first - accurate even when battery is
 # 100% charged or held at 60/80% by OEM Battery Health Charging (ASUS/Lenovo).
@@ -75,8 +91,16 @@ if (-not $DryRun) {
 
 # 3. Build worker script to run as local SYSTEM (works identically locally and over SSH)
 $runId = [guid]::NewGuid().ToString('N').Substring(0, 8)
-$workDir = 'C:\Windows\Temp\ag_drv_' + $runId
+$workDir = Join-Path (Join-Path $env:SystemRoot 'Temp') ('ag_drv_' + $runId)
 New-Item -Path $workDir -ItemType Directory -Force | Out-Null
+# Restrict worker directory to SYSTEM, Administrators, and current user before writing SYSTEM script
+$userSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+& icacls.exe $workDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${userSid}:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Output "[ERROR] Failed to restrict ACLs on worker directory '$workDir' (exit $LASTEXITCODE)."
+    exit 1
+}
 $workerPs1 = Join-Path $workDir 'worker.ps1'
 $logFile   = Join-Path $workDir 'output.log'
 $doneFile  = Join-Path $workDir 'done.flag'
@@ -198,34 +222,42 @@ try {
 
 Set-Content -Path $workerPs1 -Value $workerBody -Encoding UTF8
 
-# 4. Register & run one-shot SYSTEM scheduled task
-$action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$workerPs1`""
-$principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds)
+# 4. Register & run one-shot SYSTEM scheduled task (guaranteed cleanup in finally)
+$workerFailed = $false
+try {
+    $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$workerPs1`""
+    $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds)
 
-Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName $taskName
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
 
-# 5. Wait for completion with timeout
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-while (-not (Test-Path -LiteralPath $doneFile) -and $sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-    Start-Sleep -Seconds 2
+    # 5. Wait for completion with timeout
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $doneFile) -and $sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        Start-Sleep -Seconds 2
+    }
+
+    if (Test-Path -LiteralPath $logFile) {
+        Get-Content -LiteralPath $logFile -Encoding UTF8 | ForEach-Object { Write-Output $_ }
+    } else {
+        Write-Output "[ERR] Worker log file was not created."
+        $workerFailed = $true
+    }
+
+    if (-not (Test-Path -LiteralPath $doneFile)) {
+        Write-Output "[TIMEOUT] Driver update task exceeded ${TimeoutSeconds}s; stopping task."
+        $workerFailed = $true
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    }
+} catch {
+    Write-Output "[ERR] Failed to execute driver update task: $($_.Exception.Message)"
+    $workerFailed = $true
+} finally {
+    # 6. Cleanup scheduled task & temp folder
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-if (Test-Path -LiteralPath $logFile) {
-    Get-Content -LiteralPath $logFile -Encoding UTF8 | ForEach-Object { Write-Output $_ }
-} else {
-    Write-Output "[ERR] Worker log file was not created."
-}
-
-if (-not (Test-Path -LiteralPath $doneFile)) {
-    Write-Output "[TIMEOUT] Driver update task exceeded ${TimeoutSeconds}s; stopping task."
-    Stop-ScheduledTask -TaskName $taskName
-}
-
-# 6. Cleanup scheduled task & temp folder
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-Remove-Item -LiteralPath $workDir -Recurse -Force
 
 # 7. Before -> After Driver Update Report (when not DryRun)
 if (-not $DryRun -and $driversBefore.Count -gt 0) {
@@ -252,13 +284,20 @@ if (-not $DryRun -and $driversBefore.Count -gt 0) {
         }
     }
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-    $reportPath = Join-Path $ReportRoot "DriverUpdateReport_$stamp.json"
-    [PSCustomObject]@{
-        Timestamp       = (Get-Date).ToString('o')
-        Computer        = $env:COMPUTERNAME
-        DriversChanged  = $changes
-        BeforeSnapshot  = $driversBefore
-    } | ConvertTo-Json -Depth 4 | Out-File -FilePath $reportPath -Encoding UTF8
+    if (-not $ReportRoot -or -not $ReportRoot.Trim()) {
+        Write-Output "[WARN] ReportRoot unavailable; skipping JSON driver report."
+    } else {
+        if (-not (Test-Path -LiteralPath $ReportRoot)) {
+            New-Item -Path $ReportRoot -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+        $reportPath = Join-Path $ReportRoot "DriverUpdateReport_$stamp.json"
+        [PSCustomObject]@{
+            Timestamp       = (Get-Date).ToString('o')
+            Computer        = $env:COMPUTERNAME
+            DriversChanged  = $changes
+            BeforeSnapshot  = $driversBefore
+        } | ConvertTo-Json -Depth 4 | Out-File -FilePath $reportPath -Encoding UTF8
+    }
 
     Write-Output "`n=== DRIVER UPDATE REPORT ==="
     if ($changes.Count -gt 0) {
@@ -267,7 +306,14 @@ if (-not $DryRun -and $driversBefore.Count -gt 0) {
     } else {
         Write-Output "No active driver versions changed (reboot may be required for staged drivers to activate)."
     }
-    Write-Output "[OK] Full driver snapshot & report saved: $reportPath"
+    if ($reportPath -and (Test-Path -LiteralPath $reportPath)) {
+        Write-Output "[OK] Full driver snapshot & report saved: $reportPath"
+    }
+}
+
+if ($workerFailed) {
+    Write-Output "=== DRIVER_UPDATE_FAILED ==="
+    exit 1
 }
 
 Write-Output "=== DRIVER_UPDATE_DONE ==="

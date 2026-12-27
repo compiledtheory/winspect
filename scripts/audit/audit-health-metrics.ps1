@@ -28,6 +28,7 @@ param(
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 $result = [ordered]@{
     timestamp   = (Get-Date).ToString('o')
@@ -47,24 +48,27 @@ Write-Output '=== 1. MEMORY PRESSURE ==='
 $mem = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue
 $os  = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
 
-$committedMB   = if ($mem) { [math]::Round([double]$mem.CommittedBytes / 1MB, 1) } else { $null }
-$commitLimitMB = if ($mem) { [math]::Round([double]$mem.CommitLimit / 1MB, 1) } else { $null }
-$commitPct     = if ($mem -and $mem.CommitLimit -gt 0) { [math]::Round(([double]$mem.CommittedBytes / [double]$mem.CommitLimit) * 100, 1) } else { $null }
-$availMB       = if ($mem) { [double]$mem.AvailableMBytes } elseif ($os) { [math]::Round($os.FreePhysicalMemory / 1024, 0) } else { $null }
-$pagesPerSec   = if ($mem) { [int64]$mem.PagesPersec } else { $null }
-$totalMB       = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1024, 1) } else { $null }
+$committedMB   = if ($mem -and $null -ne $mem.CommittedBytes) { [math]::Round([double]$mem.CommittedBytes / 1MB, 1) } else { $null }
+$commitLimitMB = if ($mem -and $null -ne $mem.CommitLimit) { [math]::Round([double]$mem.CommitLimit / 1MB, 1) } else { $null }
+$commitPct     = if ($mem -and $null -ne $mem.CommittedBytes -and $null -ne $mem.CommitLimit -and [double]$mem.CommitLimit -gt 0) { [math]::Round(([double]$mem.CommittedBytes / [double]$mem.CommitLimit) * 100, 1) } else { $null }
+$availMB       = if ($mem -and $null -ne $mem.AvailableMBytes) { [double]$mem.AvailableMBytes } elseif ($os -and $null -ne $os.FreePhysicalMemory) { [math]::Round([double]$os.FreePhysicalMemory / 1024, 0) } else { $null }
+$pagesPerSec   = if ($mem -and $null -ne $mem.PagesPersec) { [int64]$mem.PagesPersec } else { $null }
+$totalMB       = if ($os -and $null -ne $os.TotalVisibleMemorySize) { [math]::Round([double]$os.TotalVisibleMemorySize / 1024, 1) } else { $null }
 
 $pfList = @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue | ForEach-Object {
     [ordered]@{
         name         = $_.Name
-        allocated_mb = [int]$_.AllocatedBaseSize
-        current_mb   = [int]$_.CurrentUsage
-        peak_mb      = [int]$_.PeakUsage
+        allocated_mb = if ($null -ne $_.AllocatedBaseSize) { [int64]$_.AllocatedBaseSize } else { 0 }
+        current_mb   = if ($null -ne $_.CurrentUsage) { [int64]$_.CurrentUsage } else { 0 }
+        peak_mb      = if ($null -ne $_.PeakUsage) { [int64]$_.PeakUsage } else { 0 }
     }
 })
 
-$memCompProc = Get-Process -Name 'Memory Compression' -ErrorAction SilentlyContinue
-$memCompMB = if ($memCompProc) { [math]::Round($memCompProc.WorkingSet64 / 1MB, 1) } else { 0 }
+$memCompProcs = @(Get-Process -Name 'Memory Compression' -ErrorAction SilentlyContinue)
+$memCompMB = if ($memCompProcs.Count -gt 0) {
+    $mcSum = ($memCompProcs | Measure-Object -Property WorkingSet64 -Sum).Sum
+    if ($null -ne $mcSum) { [math]::Round([double]$mcSum / 1MB, 1) } else { 0 }
+} else { 0 }
 
 $topMem = @(Get-Process -ErrorAction SilentlyContinue |
     Sort-Object WorkingSet64 -Descending |
@@ -117,7 +121,7 @@ Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 for ($i = 0; $i -lt $samplesCount; $i++) {
     $p = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue
-    if ($p) {
+    if ($p -and $null -ne $p.PercentProcessorTime) {
         [void]$cpuSamples.Add([double]$p.PercentProcessorTime)
     }
     if ($i -lt ($samplesCount - 1)) { Start-Sleep -Seconds $interval }
@@ -130,7 +134,7 @@ $peakCpu = if ($cpuSamples.Count -gt 0) { [math]::Round((($cpuSamples | Measure-
 $cpuCount = [Environment]::ProcessorCount
 $procDeltas = New-Object System.Collections.Generic.List[object]
 Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($null -ne $_.CPU -and $procCpuStart.ContainsKey($_.Id)) {
+    if ($null -ne $_.CPU -and $procCpuStart.ContainsKey($_.Id) -and $procCpuStart[$_.Id].Name -eq $_.Name) {
         $delta = [double]$_.CPU - $procCpuStart[$_.Id].Cpu
         if ($delta -gt 0.05) {
             $pct = if ($elapsedS -gt 0 -and $cpuCount -gt 0) { [math]::Round(($delta / ($elapsedS * $cpuCount)) * 100, 2) } else { $null }
@@ -144,27 +148,27 @@ Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
     }
 }
 $topBgCpu = @($procDeltas | Sort-Object cpu_s -Descending | Select-Object -First 10)
+$cpuSamplesArr = @($cpuSamples.ToArray())
+$activeHeavy = @($topBgCpu | Where-Object { $_.name -match 'Code|Antigravity|brave|chrome|msedge|firefox|devenv|OBS|Resolve|Photoshop|Lightroom|steam' -and $_.avg_pct -ge 1.0 })
+$workloadWarning = if ($avgCpu -ge 15 -or $activeHeavy.Count -gt 0 -or $elapsedS -lt 30) {
+    $reasons = @()
+    if ($elapsedS -lt 30) { $reasons += [string]::Format($inv, 'short {0}s window (< 60s recommended)', $elapsedS) }
+    if ($avgCpu -ge 15) { $reasons += [string]::Format($inv, 'elevated avg CPU ({0}%)', $avgCpu) }
+    if ($activeHeavy.Count -gt 0) { $reasons += "active foreground/user apps detected ($((@($activeHeavy | ForEach-Object { $_.name } | Select-Object -Unique)) -join ', '))" }
+    "Not a clean idle baseline: " + ($reasons -join '; ') + "."
+} else { $null }
 
 $result.idle_cpu = [ordered]@{
     window_seconds   = $elapsedS
-    sample_count     = $cpuSamples.Count
+    sample_count     = $cpuSamplesArr.Count
     avg_cpu_pct      = $avgCpu
     peak_cpu_pct     = $peakCpu
-    samples          = @($cpuSamples)
-    workload_warning = $(
-        $activeHeavy = @($topBgCpu | Where-Object { $_.name -match 'Code|Antigravity|brave|chrome|msedge|firefox|devenv|OBS|Resolve|Photoshop|Lightroom|steam' -and $_.avg_pct -ge 1.0 })
-        if ($avgCpu -ge 15 -or $activeHeavy.Count -gt 0 -or $elapsedS -lt 30) {
-            $reasons = @()
-            if ($elapsedS -lt 30) { $reasons += "short ${elapsedS}s window (< 60s recommended)" }
-            if ($avgCpu -ge 15) { $reasons += "elevated avg CPU ($avgCpu%)" }
-            if ($activeHeavy.Count -gt 0) { $reasons += "active foreground/user apps detected ($((@($activeHeavy | ForEach-Object { $_.name } | Select-Object -Unique)) -join ', '))" }
-            "Not a clean idle baseline: " + ($reasons -join '; ') + "."
-        } else { $null }
-    )
+    samples          = $cpuSamplesArr
+    workload_warning = $workloadWarning
     top_consumers    = $topBgCpu
 }
 
-Write-Output ("Window: {0}s ({1} samples) | Avg CPU: {2}% | Peak CPU: {3}%" -f $elapsedS, $cpuSamples.Count, $avgCpu, $peakCpu)
+Write-Output ([string]::Format($inv, "Window: {0}s ({1} samples) | Avg CPU: {2}% | Peak CPU: {3}%", $elapsedS, $cpuSamplesArr.Count, $avgCpu, $peakCpu))
 if ($topBgCpu.Count -gt 0) {
     Write-Output 'Top background CPU consumers during window:'
     $topBgCpu | Format-Table -AutoSize
@@ -215,11 +219,15 @@ foreach ($ev in $appCrashes) {
 $crashBreakdown = @(foreach ($k in ($crashGroups.Keys | Sort-Object { $crashGroups[$_].count } -Descending)) {
     $cg = $crashGroups[$k]
     $foundPath = $null
-    if ($cg.path -and (Test-Path -LiteralPath $cg.path)) { $foundPath = $cg.path }
+    if ($cg.path) {
+        try { if (Test-Path -LiteralPath $cg.path) { $foundPath = $cg.path } } catch {}
+    }
     if (-not $foundPath -and $cg.exe -ne 'Unknown') {
         foreach ($d in @("$env:SystemRoot\System32", "$env:SystemRoot\SysWOW64")) {
-            $cand = Join-Path $d $cg.exe
-            if (Test-Path -LiteralPath $cand) { $foundPath = $cand; break }
+            try {
+                $cand = Join-Path $d $cg.exe
+                if (Test-Path -LiteralPath $cand) { $foundPath = $cand; break }
+            } catch {}
         }
     }
     $pub = 'Unknown'
@@ -233,7 +241,7 @@ $crashBreakdown = @(foreach ($k in ($crashGroups.Keys | Sort-Object { $crashGrou
         executable = $cg.exe
         publisher  = $pub
         count      = $cg.count
-        latest     = $cg.latest.ToString('yyyy-MM-dd HH:mm')
+        latest     = if ($null -ne $cg.latest) { ([datetime]$cg.latest).ToString('yyyy-MM-dd HH:mm') } else { $null }
         recurring  = ($cg.count -ge 2)
         installed  = [bool]$foundPath
     }
@@ -282,26 +290,27 @@ if ($batts.Count -eq 0) {
         1 = 'Discharging'; 2 = 'On AC'; 3 = 'Fully Charged'; 4 = 'Low'; 5 = 'Critical'
         6 = 'Charging'; 7 = 'Charging (High)'; 8 = 'Charging (Low)'; 9 = 'Charging (Critical)'
     }
-    $statusText = if ($statusMap.ContainsKey([int]$b.BatteryStatus)) { $statusMap[[int]$b.BatteryStatus] } else { "Code $($b.BatteryStatus)" }
+    $statusText = if ($null -ne $b.BatteryStatus -and $statusMap.ContainsKey([int]$b.BatteryStatus)) { $statusMap[[int]$b.BatteryStatus] } else { "Code $($b.BatteryStatus)" }
+    $chargePct = if ($null -ne $b.EstimatedChargeRemaining) { [int]$b.EstimatedChargeRemaining } else { $null }
 
     $result.battery = [ordered]@{
         present              = $true
         name                 = $b.Name
         status               = $statusText
         on_ac_power          = $onAc
-        charge_pct           = [int]$b.EstimatedChargeRemaining
+        charge_pct           = $chargePct
         design_capacity_mwh  = $designMWh
         full_charge_mwh      = $fullMWh
         wear_pct             = $wearPct
         cycle_count          = $cycles
     }
 
-    Write-Output ("Battery: {0} | Status: {1} | OnAC: {2} | Charge: {3}%" -f $b.Name, $statusText, $onAc, $b.EstimatedChargeRemaining)
-    Write-Output ("Design Capacity: {0} mWh | Full Charge Capacity: {1} mWh | Wear: {2}% | Cycles: {3}" -f `
+    Write-Output ([string]::Format($inv, "Battery: {0} | Status: {1} | OnAC: {2} | Charge: {3}%", $b.Name, $statusText, $onAc, $chargePct))
+    Write-Output ([string]::Format($inv, "Design Capacity: {0} mWh | Full Charge Capacity: {1} mWh | Wear: {2}% | Cycles: {3}",
         $(if ($designMWh) { $designMWh } else { 'N/A' }),
         $(if ($fullMWh) { $fullMWh } else { 'N/A' }),
         $(if ($null -ne $wearPct) { $wearPct } else { 'N/A' }),
-        $(if ($null -ne $cycles) { $cycles } else { 'N/A' }))
+        $(if ($null -ne $cycles) { $cycles } else { 'N/A' })))
 }
 
 # ==============================================================================
@@ -323,15 +332,19 @@ foreach ($ev in $bootEvents) {
         foreach ($d in $xml.Event.EventData.Data) {
             if ($d.Name) { $dataMap[$d.Name] = $d.'#text' }
         }
-        $btMs = if ($dataMap.ContainsKey('BootTime')) { [int64]$dataMap['BootTime'] } else { $null }
-        $mainMs = if ($dataMap.ContainsKey('MainPathBootTime')) { [int64]$dataMap['MainPathBootTime'] } else { $null }
-        $postMs = if ($dataMap.ContainsKey('BootPostBootTime')) { [int64]$dataMap['BootPostBootTime'] } else { $null }
-        if ($null -ne $btMs) {
+        $btVal = [int64]0
+        $mainVal = [int64]0
+        $postVal = [int64]0
+        $hasBt = $dataMap.ContainsKey('BootTime') -and [int64]::TryParse([string]$dataMap['BootTime'], [System.Globalization.NumberStyles]::Integer, $inv, [ref]$btVal)
+        if ($hasBt) {
+            $hasMain = $dataMap.ContainsKey('MainPathBootTime') -and [int64]::TryParse([string]$dataMap['MainPathBootTime'], [System.Globalization.NumberStyles]::Integer, $inv, [ref]$mainVal)
+            $hasPost = $dataMap.ContainsKey('BootPostBootTime') -and [int64]::TryParse([string]$dataMap['BootPostBootTime'], [System.Globalization.NumberStyles]::Integer, $inv, [ref]$postVal)
+            $tsStr = if ($null -ne $ev.TimeCreated) { ([datetime]$ev.TimeCreated).ToString('yyyy-MM-dd HH:mm') } else { $null }
             [void]$bootHistory.Add([ordered]@{
-                timestamp    = $ev.TimeCreated.ToString('yyyy-MM-dd HH:mm')
-                boot_s       = [math]::Round($btMs / 1000, 1)
-                main_path_s  = if ($null -ne $mainMs) { [math]::Round($mainMs / 1000, 1) } else { $null }
-                post_boot_s  = if ($null -ne $postMs) { [math]::Round($postMs / 1000, 1) } else { $null }
+                timestamp    = $tsStr
+                boot_s       = [math]::Round($btVal / 1000, 1)
+                main_path_s  = if ($hasMain) { [math]::Round($mainVal / 1000, 1) } else { $null }
+                post_boot_s  = if ($hasPost) { [math]::Round($postVal / 1000, 1) } else { $null }
             })
         }
     } catch {}
@@ -380,7 +393,7 @@ foreach ($hwNs in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
             if ($null -eq $cpuTempC) {
                 $cpuSensor = $hwSensors | Where-Object { $_.Name -match 'CPU Package|Core \(Tctl/Tdie\)|Core Average|CPU Core' } | Select-Object -First 1
                 if (-not $cpuSensor) { $cpuSensor = $hwSensors | Where-Object { $_.Parent -match 'cpu' -and $_.Name -notmatch 'Distance' } | Select-Object -First 1 }
-                if ($cpuSensor -and $cpuSensor.Value -gt 0 -and $cpuSensor.Value -lt 130) {
+                if ($cpuSensor -and $null -ne $cpuSensor.Value -and $cpuSensor.Value -gt 0 -and $cpuSensor.Value -lt 130) {
                     $cpuTempC = [math]::Round([double]$cpuSensor.Value, 1)
                     $cpuSource = "$($hwNs.Split('/')[1]): $($cpuSensor.Name)"
                 }
@@ -388,7 +401,7 @@ foreach ($hwNs in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
             if ($null -eq $gpuTempC) {
                 $gpuSensor = $hwSensors | Where-Object { $_.Name -match 'GPU Core|GPU Edge|GPU Hot Spot' } | Select-Object -First 1
                 if (-not $gpuSensor) { $gpuSensor = $hwSensors | Where-Object { $_.Parent -match 'gpu' } | Select-Object -First 1 }
-                if ($gpuSensor -and $gpuSensor.Value -gt 0 -and $gpuSensor.Value -lt 130) {
+                if ($gpuSensor -and $null -ne $gpuSensor.Value -and $gpuSensor.Value -gt 0 -and $gpuSensor.Value -lt 130) {
                     $gpuTempC = [math]::Round([double]$gpuSensor.Value, 1)
                     $gpuSource = "$($hwNs.Split('/')[1]): $($gpuSensor.Name)"
                 }
@@ -401,8 +414,8 @@ foreach ($hwNs in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
 try {
     $acpiZones = @(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue)
     foreach ($z in $acpiZones) {
-        if ($z.CurrentTemperature -gt 2000) {
-            $c = [math]::Round(($z.CurrentTemperature / 10.0) - 273.15, 1)
+        if ($null -ne $z.CurrentTemperature -and $z.CurrentTemperature -gt 2000) {
+            $c = [math]::Round(([double]$z.CurrentTemperature / 10.0) - 273.15, 1)
             if ($c -gt 0 -and $c -lt 130) {
                 [void]$thermalZones.Add([ordered]@{ name = [string]$z.InstanceName; temp_c = $c; source = 'MSAcpi_ThermalZoneTemperature' })
             }
@@ -414,7 +427,7 @@ if ($thermalZones.Count -eq 0) {
     try {
         $perfZones = @(Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue)
         foreach ($z in $perfZones) {
-            $raw = if ($z.HighPrecisionTemperature -gt 2000) { $z.HighPrecisionTemperature / 10.0 } elseif ($z.Temperature -gt 200) { [double]$z.Temperature } else { $null }
+            $raw = if ($null -ne $z.HighPrecisionTemperature -and $z.HighPrecisionTemperature -gt 2000) { [double]$z.HighPrecisionTemperature / 10.0 } elseif ($null -ne $z.Temperature -and $z.Temperature -gt 200) { [double]$z.Temperature } else { $null }
             if ($null -ne $raw) {
                 $c = [math]::Round($raw - 273.15, 1)
                 if ($c -gt 0 -and $c -lt 130) {
@@ -437,8 +450,10 @@ if ($null -eq $gpuTempC) {
         $nvsmi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
         if ($nvsmi) {
             $nvLines = @(& $nvsmi.Source --query-gpu=name,temperature.gpu,utilization.gpu --format=csv,noheader,nounits 2>$null)
+            $nvExit = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
             $nvOut = if ($nvLines.Count -gt 0) { [string]$nvLines[0] } else { $null }
-            if ($LASTEXITCODE -eq 0 -and $nvOut) {
+            if ($nvExit -eq 0 -and $nvOut) {
                 $parts = ($nvOut -split ',') | ForEach-Object { $_.Trim() }
                 if ($parts.Count -ge 2) {
                     $parsedTemp = 0.0
@@ -488,8 +503,8 @@ $thermalObj = [ordered]@{
 if ($result.Contains('thermals')) { $result.Remove('thermals') }
 $result.Add('thermals', $thermalObj)
 
-Write-Output ("CPU Temp: {0} | Source: {1}" -f $(if ($null -ne $cpuTempC) { "$cpuTempC C" } else { 'N/A' }), $(if ($cpuSource) { $cpuSource } else { 'unavailable' }))
-Write-Output ("GPU Temp: {0} | GPU: {1} | Source: {2}" -f $(if ($null -ne $gpuTempC) { "$gpuTempC C" } else { 'N/A' }), $(if ($gpuName) { $gpuName } else { 'N/A' }), $(if ($gpuSource) { $gpuSource } else { 'unavailable' }))
+Write-Output ([string]::Format($inv, "CPU Temp: {0} | Source: {1}", $(if ($null -ne $cpuTempC) { [string]::Format($inv, "{0} C", $cpuTempC) } else { 'N/A' }), $(if ($cpuSource) { $cpuSource } else { 'unavailable' })))
+Write-Output ([string]::Format($inv, "GPU Temp: {0} | GPU: {1} | Source: {2}", $(if ($null -ne $gpuTempC) { [string]::Format($inv, "{0} C", $gpuTempC) } else { 'N/A' }), $(if ($gpuName) { $gpuName } else { 'N/A' }), $(if ($gpuSource) { $gpuSource } else { 'unavailable' })))
 if ($thermalNote) { Write-Output "Note: $thermalNote" }
 
 if ($JsonOut) {
@@ -498,7 +513,7 @@ if ($JsonOut) {
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -Path $parent -ItemType Directory -Force | Out-Null
     }
-    $json = $result | ConvertTo-Json -Depth 5
+    $json = $result | ConvertTo-Json -Depth 7
     [IO.File]::WriteAllText($resolvedOut, $json, (New-Object Text.UTF8Encoding($false)))
     Write-Output ("`n[OK] JSON metrics saved to: {0}" -f $resolvedOut)
 }

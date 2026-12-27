@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Read-only driver health, age, signature, and error audit for Windows 10/11.
@@ -12,20 +13,20 @@
 $ErrorActionPreference = 'SilentlyContinue'
 
 Write-Output "=== 1. PROBLEM / ERRORED / CORRUPTED PNP DEVICES ==="
-$problemDevices = Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 } |
-    Select-Object PNPClass, Name, Status, ConfigManagerErrorCode, DeviceID
-if ($problemDevices) {
+$problemDevices = @(Get-CimInstance Win32_PnPEntity | Where-Object { $null -ne $_.ConfigManagerErrorCode -and $_.ConfigManagerErrorCode -ne 0 } |
+    Select-Object PNPClass, Name, Status, ConfigManagerErrorCode, DeviceID)
+if ($problemDevices.Count -gt 0) {
     $problemDevices | Sort-Object PNPClass, Name | Format-Table -AutoSize
 } else {
     Write-Output "None (all PnP devices report ConfigManagerErrorCode = 0)"
 }
 
 Write-Output "`n=== 2. UNSIGNED DRIVERS (IsSigned != True) ==="
-$allDrivers = Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -and $_.DriverVersion }
-$unsigned = $allDrivers | Where-Object { $_.IsSigned -ne $true } |
+$allDrivers = @(Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -and $_.DriverVersion })
+$unsigned = @($allDrivers | Where-Object { $_.IsSigned -ne $true } |
     Select-Object DeviceClass, DeviceName, DriverProviderName, DriverVersion,
-        @{N='DriverDate';E={ if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') } else { 'Unknown' } }}
-if ($unsigned) {
+        @{N='DriverDate';E={ if ($_.DriverDate -is [datetime]) { $_.DriverDate.ToString('yyyy-MM-dd') } else { 'Unknown' } }})
+if ($unsigned.Count -gt 0) {
     $unsigned | Sort-Object DeviceClass, DeviceName | Format-Table -AutoSize
 } else {
     Write-Output "None (all enumerated drivers are signed)"
@@ -34,30 +35,30 @@ if ($unsigned) {
 Write-Output "`n=== 3. KEY HARDWARE DRIVERS (GPU, NETWORK, AUDIO, STORAGE, BLUETOOTH) ==="
 $now = Get-Date
 $keyClasses = @('Display','Net','MEDIA','SCSIAdapter','HDC','DiskDrive','Bluetooth','Biometric','Camera')
-$keyDrivers = $allDrivers | Where-Object {
+$keyDrivers = @($allDrivers | Where-Object {
     $_.DeviceClass -in $keyClasses -and
     $_.DriverProviderName -notmatch '^Microsoft$'
 } | Select-Object DeviceClass, DeviceName, DriverProviderName, DriverVersion,
-    @{N='Date';E={ if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') } else { 'Unknown' } }},
-    @{N='Age_Yrs';E={ if ($_.DriverDate) { [math]::Round(($now - $_.DriverDate).TotalDays / 365.25, 1) } else { $null } }} |
-    Sort-Object DeviceClass, Age_Yrs -Descending
-if ($keyDrivers) {
+    @{N='Date';E={ if ($_.DriverDate -is [datetime]) { $_.DriverDate.ToString('yyyy-MM-dd') } else { 'Unknown' } }},
+    @{N='Age_Yrs';E={ if ($_.DriverDate -is [datetime]) { [math]::Round(($now - $_.DriverDate).TotalDays / 365.25, 1) } else { $null } }} |
+    Sort-Object DeviceClass, Age_Yrs -Descending)
+if ($keyDrivers.Count -gt 0) {
     $keyDrivers | Format-Table -AutoSize
 } else {
     Write-Output "No non-Microsoft key hardware drivers found."
 }
 
 Write-Output "`n=== 4. OUTDATED NON-MICROSOFT DRIVERS (> 3 YEARS OLD) ==="
-$outdated = $allDrivers | Where-Object {
-    $_.DriverDate -and
+$outdated = @($allDrivers | Where-Object {
+    ($_.DriverDate -is [datetime]) -and
     $_.DriverProviderName -and
     $_.DriverProviderName -notmatch '^Microsoft$' -and
     (($now - $_.DriverDate).TotalDays / 365.25) -ge 3.0
 } | Select-Object DeviceClass, DeviceName, DriverProviderName, DriverVersion,
     @{N='Date';E={ $_.DriverDate.ToString('yyyy-MM-dd') }},
     @{N='Age_Yrs';E={ [math]::Round(($now - $_.DriverDate).TotalDays / 365.25, 1) }} |
-    Sort-Object Age_Yrs -Descending | Select-Object -First 25
-if ($outdated) {
+    Sort-Object Age_Yrs -Descending | Select-Object -First 25)
+if ($outdated.Count -gt 0) {
     $outdated | Format-Table -AutoSize
 } else {
     Write-Output "None (no non-Microsoft drivers older than 3 years)"
@@ -65,16 +66,16 @@ if ($outdated) {
 
 Write-Output "`n=== 5. RECENT DRIVER / DISPLAY / KERNEL-PNP / BSOD EVENTS (LAST 30 DAYS) ==="
 $since = (Get-Date).AddDays(-30)
-$events = Get-WinEvent -FilterHashtable @{
+$events = @(Get-WinEvent -FilterHashtable @{
     LogName   = 'System'
     StartTime = $since
     Level     = 1,2,3
-} -ErrorAction SilentlyContinue | Where-Object {
+} -MaxEvents 500 -ErrorAction SilentlyContinue | Where-Object {
     $_.ProviderName -match 'DriverFrameworks|Kernel-PnP|Display|nvlddmkm|amdkmdag|igfx|WHEA-Logger|BugCheck|disk|storahci|stornvme' -or
     ($_.ProviderName -eq 'Service Control Manager' -and $_.Id -in 7000,7026)
 } | Select-Object -First 20 TimeCreated, LevelDisplayName, ProviderName, Id,
-    @{N='Message';E={ ($_.Message -replace '\s+', ' ').Substring(0, [math]::Min(140, ($_.Message -replace '\s+', ' ').Length)) }}
-if ($events) {
+    @{N='Message';E={ $m = ([string]$_.Message -replace '\s+', ' '); $m.Substring(0, [math]::Min(140, $m.Length)) }})
+if ($events.Count -gt 0) {
     $events | Format-Table -AutoSize -Wrap
 } else {
     Write-Output "None (no driver/display/BSOD warnings or errors in the last 30 days)"
@@ -96,8 +97,12 @@ try {
 }
 
 Write-Output "`n=== 7. OEM DRIVER STORE SUMMARY ==="
-$oemCount = @(pnputil /enum-drivers 2>$null | Select-String -Pattern 'oem\d+\.inf').Count
-$global:LASTEXITCODE = 0
-Write-Output "Installed third-party OEM driver packages in DriverStore: $oemCount"
+if (Get-Command pnputil.exe -ErrorAction SilentlyContinue) {
+    $oemCount = @(pnputil.exe /enum-drivers 2>$null | Select-String -Pattern 'oem\d+\.inf').Count
+    $global:LASTEXITCODE = 0
+    Write-Output "Installed third-party OEM driver packages in DriverStore: $oemCount"
+} else {
+    Write-Output "(pnputil unavailable)"
+}
 
 Write-Output "=== DRIVERS_AUDIT_DONE ==="

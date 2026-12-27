@@ -81,18 +81,39 @@ if ($HistoryPath) {
 if ($effHistPath -and (Test-Path -LiteralPath $effHistPath)) {
     try {
         $hRaw = Read-JsonFile -Path $effHistPath
-        $hAll = if ($hRaw -is [array]) { @($hRaw) } elseif ($hRaw.PSObject.Properties['snapshots']) { @($hRaw.snapshots) } else { @($hRaw) }
-        $targetUuid = if ($MachineUuid) {
-            $MachineUuid
-        } elseif ($m -and $m.machine_id -and $m.machine_id.bios_uuid) {
-            [string]$m.machine_id.bios_uuid
-        } elseif ($ap -and $ap.PSObject.Properties['machine_id'] -and $ap.machine_id.bios_uuid) {
-            [string]$ap.machine_id.bios_uuid
-        } else { $null }
-        if ($targetUuid) {
-            $hAll = @($hAll | Where-Object { (-not $_.machine_id.bios_uuid) -or ([string]$_.machine_id.bios_uuid -eq $targetUuid) })
+        if ($null -ne $hRaw) {
+            $hAll = if ($hRaw -is [array]) {
+                @($hRaw)
+            } elseif ($hRaw.PSObject.Properties['snapshots']) {
+                $snVal = $hRaw.PSObject.Properties['snapshots'].Value
+                if ($null -eq $snVal) { @() } else { @($snVal) }
+            } else {
+                @($hRaw)
+            }
+            $hAll = @($hAll | Where-Object { $null -ne $_ -and $_ -isnot [string] -and $_ -isnot [ValueType] -and $null -ne $_.PSObject.Properties })
+            $targetUuid = if ($MachineUuid) {
+                $MachineUuid
+            } elseif ($m -and $m.machine_id -and $m.machine_id.bios_uuid) {
+                [string]$m.machine_id.bios_uuid
+            } elseif ($ap -and $ap.PSObject.Properties['machine_id'] -and $ap.machine_id -and $ap.machine_id.bios_uuid) {
+                [string]$ap.machine_id.bios_uuid
+            } else { $null }
+            if ($targetUuid) {
+                $hAll = @($hAll | Where-Object {
+                    $mu = if ($_.PSObject.Properties['machine_id'] -and $_.machine_id) { $_.machine_id.bios_uuid } else { $null }
+                    (-not $mu) -or ([string]$mu -eq $targetUuid)
+                })
+            }
+            $historySnapshots = @($hAll | Sort-Object {
+                $dto = [datetimeoffset]::MinValue
+                $ts = [string]$_.timestamp
+                if ($ts -and [datetimeoffset]::TryParse($ts, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dto)) {
+                    '0_' + $dto.UtcTicks.ToString('D20', [Globalization.CultureInfo]::InvariantCulture)
+                } else {
+                    '1_' + $ts
+                }
+            })
         }
-        $historySnapshots = @($hAll | Sort-Object { [string]$_.timestamp })
     } catch {
         $historySnapshots = @()
     }
@@ -144,26 +165,81 @@ function Esc($s) {
     return [System.Net.WebUtility]::HtmlEncode([string]$s)
 }
 
+function ToD($v, $Default = 0.0) {
+    if ($null -eq $v -or $v -is [bool]) { return $Default }
+    $d = 0.0
+    if ($v -is [double] -or $v -is [float] -or $v -is [decimal] -or $v -is [int] -or $v -is [long]) {
+        $d = [double]$v
+    } else {
+        $s = ([string]$v).Trim()
+        if (-not $s) { return $Default }
+        if (-not [double]::TryParse($s, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) {
+            return $Default
+        }
+    }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $Default }
+    return $d
+}
+
+function ToI($v, $Default = 0) {
+    $d = ToD $v $null
+    if ($null -eq $d) { return $Default }
+    if ($d -gt [int]::MaxValue -or $d -lt [int]::MinValue) { return $Default }
+    return [int][math]::Round($d, 0)
+}
+
+function FmtNum($v, [int]$Decimals = 1) {
+    $d = ToD $v $null
+    if ($null -eq $d) { return '0' }
+    return ([math]::Round($d, $Decimals)).ToString([Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ClampPct($v) {
+    $d = ToD $v 0.0
+    if ($d -lt 0.0) { return 0.0 }
+    if ($d -gt 100.0) { return 100.0 }
+    return [math]::Round($d, 1)
+}
+
+function FmtDate($raw, [string]$Format = 'yyyy-MM-dd HH:mm') {
+    if ($null -eq $raw -or [string]::IsNullOrWhiteSpace([string]$raw)) { return '' }
+    $dto = [datetimeoffset]::MinValue
+    $s = [string]$raw
+    if ([datetimeoffset]::TryParse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dto)) {
+        return $dto.LocalDateTime.ToString($Format, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    $dt = [datetime]::MinValue
+    if ([datetime]::TryParse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dt)) {
+        return $dt.ToString($Format, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return (Esc $s)
+}
+
 function Format-Delta($before, $after, $unit) {
-    if ($null -eq $before -or $null -eq $after) { return '&mdash;' }
-    $d = [math]::Round(([double]$after - [double]$before), 1)
+    $b = ToD $before $null
+    $a = ToD $after $null
+    if ($null -eq $b -or $null -eq $a) { return '&mdash;' }
+    $d = [math]::Round(($a - $b), 1)
     $sign = if ($d -gt 0) { '+' } else { '' }
-    return "${sign}${d} $unit"
+    $dStr = $d.ToString([Globalization.CultureInfo]::InvariantCulture)
+    return "${sign}${dStr} $(Esc $unit)"
 }
 
 $hostName = if ($m -and $m.machine_id -and $m.machine_id.hostname) { $m.machine_id.hostname } elseif ($m -and $m.hostname) { $m.hostname } elseif ($m -and $m.target) { $m.target } elseif ($ap -and $ap.hostname) { $ap.hostname } elseif ($hm -and $hm.hostname) { $hm.hostname } else { $env:COMPUTERNAME }
 
-$hsBefore   = if ($m) { $m.metrics.before.health_score } else { $null }
-$hsAfter    = if ($m) { $m.metrics.after.health_score } else { $null }
-$ramBefore  = if ($m) { $m.metrics.before.free_ram_mb } else { $null }
-$ramAfter   = if ($m) { $m.metrics.after.free_ram_mb } else { $null }
-$cBefore    = if ($m) { $m.metrics.before.c_free_gb } else { $null }
-$cAfter     = if ($m) { $m.metrics.after.c_free_gb } else { $null }
-$bootBefore = if ($m) { $m.metrics.before.boot_time_s } else { $null }
-$bootAfter  = if ($m) { $m.metrics.after.boot_time_s } else { $null }
+$mBefore    = if ($m -and $m.metrics -and $m.metrics.before) { $m.metrics.before } else { $null }
+$mAfter     = if ($m -and $m.metrics -and $m.metrics.after)  { $m.metrics.after }  else { $null }
+$hsBefore   = if ($mBefore) { $mBefore.health_score } else { $null }
+$hsAfter    = if ($mAfter)  { $mAfter.health_score }  else { $null }
+$ramBefore  = if ($mBefore) { $mBefore.free_ram_mb }  else { $null }
+$ramAfter   = if ($mAfter)  { $mAfter.free_ram_mb }   else { $null }
+$cBefore    = if ($mBefore) { $mBefore.c_free_gb }    else { $null }
+$cAfter     = if ($mAfter)  { $mAfter.c_free_gb }     else { $null }
+$bootBefore = if ($mBefore) { $mBefore.boot_time_s }  else { $null }
+$bootAfter  = if ($mAfter)  { $mAfter.boot_time_s }   else { $null }
 
-$doneCount  = if ($m) { @($m.steps.PSObject.Properties | Where-Object { $_.Value -eq 'done' }).Count } else { 0 }
-$totalSteps = if ($m) { @($m.steps.PSObject.Properties).Count } else { 0 }
+$doneCount  = if ($m -and $m.steps) { @($m.steps.PSObject.Properties | Where-Object { $_.Value -eq 'done' }).Count } else { 0 }
+$totalSteps = if ($m -and $m.steps) { @($m.steps.PSObject.Properties).Count } else { 0 }
 
 function New-CollapsibleRow($Metric, $BeforeText, $AfterText, $DeltaText, $DetailText) {
     return @"
@@ -186,27 +262,27 @@ if ($m.PSObject.Properties['summary_rows'] -and @($m.summary_rows).Count -gt 0) 
         [void]$rowsSb.AppendLine((New-CollapsibleRow $r.metric (Esc $r.before) (Esc $r.after) (Esc $r.delta) $r.detail))
     }
 } else {
-    $hsB  = if ($null -ne $hsBefore)  { "$hsBefore / 100" } else { '&mdash;' }
-    $hsA  = if ($null -ne $hsAfter)   { "$hsAfter / 100" }  else { '&mdash;' }
-    $ramB = if ($null -ne $ramBefore) { "$ramBefore MB" }   else { '&mdash;' }
-    $ramA = if ($null -ne $ramAfter)  { "$ramAfter MB" }    else { '&mdash;' }
-    $cB   = if ($null -ne $cBefore)   { "$cBefore GB" }     else { '&mdash;' }
-    $cA   = if ($null -ne $cAfter)    { "$cAfter GB" }      else { '&mdash;' }
+    $hsB  = if ($null -ne $hsBefore)  { "$(Esc $hsBefore) / 100" } else { '&mdash;' }
+    $hsA  = if ($null -ne $hsAfter)   { "$(Esc $hsAfter) / 100" }  else { '&mdash;' }
+    $ramB = if ($null -ne $ramBefore) { "$(Esc $ramBefore) MB" }   else { '&mdash;' }
+    $ramA = if ($null -ne $ramAfter)  { "$(Esc $ramAfter) MB" }    else { '&mdash;' }
+    $cB   = if ($null -ne $cBefore)   { "$(Esc $cBefore) GB" }     else { '&mdash;' }
+    $cA   = if ($null -ne $cAfter)    { "$(Esc $cAfter) GB" }      else { '&mdash;' }
 
-    $switchesTxt = if (@($m.plan.switches).Count -gt 0) { ($m.plan.switches -join ', ') } else { 'None recorded' }
+    $switchesTxt = if ($m.plan -and @($m.plan.switches).Count -gt 0) { ($m.plan.switches -join ', ') } else { 'None recorded' }
     [void]$rowsSb.AppendLine((New-CollapsibleRow 'Health Score' $hsB $hsA (Format-Delta $hsBefore $hsAfter 'pts') "Composite system health score before vs. after approved maintenance. Switches: $switchesTxt."))
     [void]$rowsSb.AppendLine((New-CollapsibleRow 'Free RAM' $ramB $ramA (Format-Delta $ramBefore $ramAfter 'MB') "Available physical memory reported by Win32_OperatingSystem. Post-reboot idle free RAM may be higher once disabled startup apps no longer launch."))
     [void]$rowsSb.AppendLine((New-CollapsibleRow 'Free C: Space' $cB $cA (Format-Delta $cBefore $cAfter 'GB') "Free space on C: after approved cache/temp cleanup and optional disk-space reclamation."))
     if ($null -ne $bootBefore -or $null -ne $bootAfter) {
-        $bootB = if ($null -ne $bootBefore) { "$bootBefore s" } else { '&mdash;' }
-        $bootA = if ($null -ne $bootAfter)  { "$bootAfter s" }  else { '&mdash;' }
+        $bootB = if ($null -ne $bootBefore) { "$(Esc $bootBefore) s" } else { '&mdash;' }
+        $bootA = if ($null -ne $bootAfter)  { "$(Esc $bootAfter) s" }  else { '&mdash;' }
         [void]$rowsSb.AppendLine((New-CollapsibleRow 'Boot Time' $bootB $bootA (Format-Delta $bootBefore $bootAfter 's') "Total boot time from Windows Diagnostics-Performance Event ID 100 (lower is faster; post-reboot measurement recommended)."))
     }
 }
 }
 
 $stepPills = New-Object Text.StringBuilder
-if ($m) {
+if ($m -and $m.steps) {
 foreach ($prop in $m.steps.PSObject.Properties) {
     $dotClass = switch ([string]$prop.Value) {
         'done'        { 'dot' }
@@ -220,11 +296,11 @@ foreach ($prop in $m.steps.PSObject.Properties) {
 }
 }
 
-$targetsHtml = if ($m -and @($m.plan.targets).Count -gt 0) {
+$targetsHtml = if ($m -and $m.plan -and @($m.plan.targets).Count -gt 0) {
     (@($m.plan.targets) | ForEach-Object { "<li>$(Esc $_)</li>" }) -join "`n"
 } else { '<li class="muted">None</li>' }
 
-$keepHtml = if ($m -and @($m.plan.keep).Count -gt 0) {
+$keepHtml = if ($m -and $m.plan -and @($m.plan.keep).Count -gt 0) {
     (@($m.plan.keep) | ForEach-Object { "<li>$(Esc $_)</li>" }) -join "`n"
 } else { '<li class="muted">None</li>' }
 
@@ -241,15 +317,16 @@ if ($m -and @($m.notes).Count -gt 0) {
 
 $healthMetricsSection = ''
 if ($hm) {
-    $mem = $hm.memory
-    $cpu = $hm.idle_cpu
-    $rel = $hm.reliability
-    $bat = $hm.battery
+    $mem = if ($hm.PSObject.Properties['memory'] -and $hm.memory) { $hm.memory } else { [PSCustomObject]@{} }
+    $cpu = if ($hm.PSObject.Properties['idle_cpu'] -and $hm.idle_cpu) { $hm.idle_cpu } else { [PSCustomObject]@{} }
+    $rel = if ($hm.PSObject.Properties['reliability'] -and $hm.reliability) { $hm.reliability } else { [PSCustomObject]@{} }
+    $bat = if ($hm.PSObject.Properties['battery'] -and $hm.battery) { $hm.battery } else { [PSCustomObject]@{} }
 
-    $commitPctNum = if ($null -ne $mem.commit_pct) { [math]::Min(100, [math]::Max(0, [double]$mem.commit_pct)) } else { 0 }
+    $commitPctNum = ClampPct $mem.commit_pct
+    $commitPctCss = $commitPctNum.ToString([Globalization.CultureInfo]::InvariantCulture)
     $commitBarCls = if ($commitPctNum -ge 85) { 'bar-fill bar-fail' } elseif ($commitPctNum -ge 65) { 'bar-fill bar-warn' } else { 'bar-fill bar-ok' }
 
-    $cpuAvgNum = if ($null -ne $cpu.avg_cpu_pct) { [math]::Min(100, [math]::Max(0, [double]$cpu.avg_cpu_pct)) } else { 0 }
+    $cpuAvgNum = ClampPct $cpu.avg_cpu_pct
     $cpuBarCls = if ($cpuAvgNum -ge 30) { 'bar-fill bar-fail' } elseif ($cpuAvgNum -ge 15) { 'bar-fill bar-warn' } else { 'bar-fill bar-ok' }
 
     $pfText = if ($mem.pagefiles -and @($mem.pagefiles).Count -gt 0) {
@@ -273,10 +350,11 @@ if ($hm) {
         $fullTxt   = if ($null -ne $bat.full_charge_mwh)     { "$($bat.full_charge_mwh) mWh" }     else { 'N/A' }
         $wearTxt   = if ($null -ne $bat.wear_pct)            { "$($bat.wear_pct)%" }                else { 'N/A' }
         $cycTxt    = if ($null -ne $bat.cycle_count)         { "$($bat.cycle_count)" }              else { 'Unavailable' }
-        $chgNum    = if ($null -ne $bat.charge_pct)          { [math]::Min(100, [math]::Max(0, [double]$bat.charge_pct)) } else { 0 }
+        $chgNum    = ClampPct $bat.charge_pct
+        $chgCss    = $chgNum.ToString([Globalization.CultureInfo]::InvariantCulture)
         $batBarCls = if ($chgNum -le 20) { 'bar-fill bar-fail' } elseif ($chgNum -le 45) { 'bar-fill bar-warn' } else { 'bar-fill bar-ok' }
         @"
-      <div class="bar-wrap"><div class="bar-head"><span>Charge Level</span><strong>$(Esc $bat.charge_pct)%</strong></div><div class="bar"><div class="$batBarCls" style="width:${chgNum}%"></div></div></div>
+      <div class="bar-wrap"><div class="bar-head"><span>Charge Level</span><strong>$(Esc $bat.charge_pct)%</strong></div><div class="bar"><div class="$batBarCls" style="width:${chgCss}%"></div></div></div>
       <div class="metrics-row metrics-3">
         <div class="mr"><span>Status</span><strong>$(Esc $bat.status)</strong></div>
         <div class="mr"><span>Power</span><strong>$(if($bat.on_ac_power){'AC'}else{'Battery'})</strong></div>
@@ -288,19 +366,19 @@ if ($hm) {
 "@
     } else { '<div class="empty">No battery detected (desktop or not reported by firmware).</div>' }
 
-    $snapDate = try { ([datetime]$hm.timestamp).ToString('yyyy-MM-dd HH:mm') } catch { $hm.timestamp }
+    $snapDate = FmtDate $hm.timestamp 'yyyy-MM-dd HH:mm'
 
     # Inline SVG chart: Idle CPU utilization over window
     $cpuSvg = ''
     if ($cpu.samples -and @($cpu.samples).Count -ge 2) {
-        $pts = @($cpu.samples)
+        $pts = @($cpu.samples | ForEach-Object { ToD $_ 0.0 })
         $w = 640; $h = 72; $padY = 6
-        $maxVal = [math]::Max(20, [double](($pts | Measure-Object -Maximum).Maximum))
+        $maxVal = [math]::Max(20.0, (ToD (($pts | Measure-Object -Maximum).Maximum) 20.0))
         $coords = New-Object System.Collections.Generic.List[string]
         $stepX = $w / [double]($pts.Count - 1)
         for ($i = 0; $i -lt $pts.Count; $i++) {
             $x = ([math]::Round($i * $stepX, 1)).ToString([Globalization.CultureInfo]::InvariantCulture)
-            $y = ([math]::Round(($h - $padY) - (([double]$pts[$i] / $maxVal) * ($h - ($padY * 2))), 1)).ToString([Globalization.CultureInfo]::InvariantCulture)
+            $y = ([math]::Round(($h - $padY) - (($pts[$i] / $maxVal) * ($h - ($padY * 2))), 1)).ToString([Globalization.CultureInfo]::InvariantCulture)
             [void]$coords.Add("$x,$y")
         }
         $polyLine = $coords -join ' '
@@ -311,28 +389,31 @@ if ($hm) {
           <polygon points="$areaPts" fill="rgba(56,189,248,0.16)" />
           <polyline points="$polyLine" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
         </svg>
-        <div class="chart-axis"><span>0s</span><span>Peak scale: $([math]::Round($maxVal,0))%</span><span>$(Esc $cpu.window_seconds)s</span></div>
+        <div class="chart-axis"><span>0s</span><span>Peak scale: $(FmtNum $maxVal 0)%</span><span>$(Esc $cpu.window_seconds)s</span></div>
       </div>
 "@
     }
 
     # Inline SVG chart: Memory breakdown (Used vs Available)
-    $memUsedMb = if ($null -ne $mem.total_ram_mb -and $null -ne $mem.available_mb) { [math]::Round([double]$mem.total_ram_mb - [double]$mem.available_mb, 1) } else { 0 }
-    $memUsedPct = if ($mem.total_ram_mb -and $mem.total_ram_mb -gt 0) { [math]::Round(($memUsedMb / [double]$mem.total_ram_mb) * 100, 1) } else { 0 }
+    $memTotalVal = ToD $mem.total_ram_mb $null
+    $memAvailVal = ToD $mem.available_mb $null
+    $memUsedMb = if ($null -ne $memTotalVal -and $null -ne $memAvailVal) { [math]::Round($memTotalVal - $memAvailVal, 1) } else { 0 }
+    $memUsedPct = if ($null -ne $memTotalVal -and $memTotalVal -gt 0) { [math]::Round(($memUsedMb / $memTotalVal) * 100, 1) } else { 0 }
 
     # Inline SVG bar chart: Boot Time history
-    $bootObj = $hm.boot
+    $bootObj = if ($hm.PSObject.Properties['boot']) { $hm.boot } else { $null }
     $bootCardHtml = ''
     if ($bootObj) {
-        $bootHist = @($bootObj.history)
+        $bootHist = @($bootObj.history | Where-Object { $null -ne $_ })
         $bootBarsHtml = ''
         if ($bootHist.Count -gt 0) {
-            $maxBoot = [math]::Max(10, [double](($bootHist | ForEach-Object { [double]$_.boot_s } | Measure-Object -Maximum).Maximum))
+            $maxBoot = [math]::Max(10.0, (ToD (($bootHist | ForEach-Object { ToD $_.boot_s 0.0 } | Measure-Object -Maximum).Maximum) 10.0))
             $barItems = New-Object Text.StringBuilder
             foreach ($bh in $bootHist) {
-                $bPct = [math]::Round(([double]$bh.boot_s / $maxBoot) * 100, 1)
+                $bPct = ClampPct ((ToD $bh.boot_s 0.0) / $maxBoot * 100.0)
+                $bPctCss = $bPct.ToString([Globalization.CultureInfo]::InvariantCulture)
                 $lbl = if ($bh.timestamp) { $bh.timestamp } else { 'Boot' }
-                [void]$barItems.AppendLine("<div class=`"v-bar-col`"><strong class=`"v-bar-val`">$(Esc $bh.boot_s)s</strong><div class=`"v-bar-track`"><div class=`"v-bar-fill`" style=`"height:${bPct}%`"></div></div><span class=`"v-bar-lbl`">$(Esc $lbl)</span></div>")
+                [void]$barItems.AppendLine("<div class=`"v-bar-col`"><strong class=`"v-bar-val`">$(Esc $bh.boot_s)s</strong><div class=`"v-bar-track`"><div class=`"v-bar-fill`" style=`"height:${bPctCss}%`"></div></div><span class=`"v-bar-lbl`">$(Esc $lbl)</span></div>")
             }
             $bootBarsHtml = "<div class=`"v-bars`">$($barItems.ToString())</div>"
         } else {
@@ -357,18 +438,24 @@ if ($hm) {
     }
 
     # Horizontal bars for Reliability counts
-    $relMax = [math]::Max(1, [int]((@($rel.application_crashes, $rel.application_hangs, $rel.windows_crashes, $rel.unexpected_shutdowns, $rel.hardware_errors_whea, $rel.critical_sys_events) | Measure-Object -Maximum).Maximum))
+    $rAppCr = ToI $rel.application_crashes 0
+    $rAppHg = ToI $rel.application_hangs 0
+    $rWinCr = ToI $rel.windows_crashes 0
+    $rUnexp = ToI $rel.unexpected_shutdowns 0
+    $rWhea  = ToI $rel.hardware_errors_whea 0
+    $rCrit  = ToI $rel.critical_sys_events 0
+    $relMax = [math]::Max(1, [int]((@($rAppCr, $rAppHg, $rWinCr, $rUnexp, $rWhea, $rCrit) | Measure-Object -Maximum).Maximum))
     $relItems = @(
-        @{ label='App Crashes'; val=[int]$rel.application_crashes; cls=if($rel.application_crashes -gt 0){'h-bar-warn'}else{''} },
-        @{ label='Unexpected Off'; val=[int]$rel.unexpected_shutdowns; cls=if($rel.unexpected_shutdowns -gt 0){'h-bar-warn'}else{''} },
-        @{ label='Critical System'; val=[int]$rel.critical_sys_events; cls=if($rel.critical_sys_events -gt 0){'h-bar-warn'}else{''} },
-        @{ label='OS Crashes'; val=[int]$rel.windows_crashes; cls=if($rel.windows_crashes -gt 0){'h-bar-fail'}else{''} },
-        @{ label='WHEA Hardware'; val=[int]$rel.hardware_errors_whea; cls=if($rel.hardware_errors_whea -gt 0){'h-bar-fail'}else{''} },
-        @{ label='App Hangs'; val=[int]$rel.application_hangs; cls='' }
+        @{ label='App Crashes'; val=$rAppCr; cls=if($rAppCr -gt 0){'h-bar-warn'}else{''} },
+        @{ label='Unexpected Off'; val=$rUnexp; cls=if($rUnexp -gt 0){'h-bar-warn'}else{''} },
+        @{ label='Critical System'; val=$rCrit; cls=if($rCrit -gt 0){'h-bar-warn'}else{''} },
+        @{ label='OS Crashes'; val=$rWinCr; cls=if($rWinCr -gt 0){'h-bar-fail'}else{''} },
+        @{ label='WHEA Hardware'; val=$rWhea; cls=if($rWhea -gt 0){'h-bar-fail'}else{''} },
+        @{ label='App Hangs'; val=$rAppHg; cls='' }
     )
     $relBarsSb = New-Object Text.StringBuilder
     foreach ($ri in $relItems) {
-        $rp = [math]::Round(($ri.val / [double]$relMax) * 100, 1)
+        $rp = (ClampPct ($ri.val / [double]$relMax * 100.0)).ToString([Globalization.CultureInfo]::InvariantCulture)
         [void]$relBarsSb.AppendLine("<div class=`"h-bar-row`"><span class=`"h-bar-lbl`">$(Esc $ri.label)</span><div class=`"h-bar-track`"><div class=`"h-bar-fill $($ri.cls)`" style=`"width:${rp}%`"></div></div><strong class=`"h-bar-val`">$($ri.val)</strong></div>")
     }
 
@@ -384,15 +471,17 @@ if ($hm) {
         }) -join "`n"
     } else { '<tr><td colspan="6" class="muted">No application crashes recorded in this window.</td></tr>' }
 
-    $therm = $hm.thermals
+    $therm = if ($hm.PSObject.Properties['thermals']) { $hm.thermals } else { $null }
     $thermChip = if ($therm -and $therm.available) { 'Active' } else { 'N/A' }
-    $cpuTempStr = if ($therm -and $null -ne $therm.cpu_temp_c) { "$($therm.cpu_temp_c) &deg;C" } else { 'N/A' }
-    $gpuTempStr = if ($therm -and $null -ne $therm.gpu_temp_c) { "$($therm.gpu_temp_c) &deg;C" } else { 'N/A' }
-    $cpuTempCls = if ($therm -and $null -ne $therm.cpu_temp_c) { if ([double]$therm.cpu_temp_c -ge 90) { 'fail' } elseif ([double]$therm.cpu_temp_c -ge 80) { 'warn' } else { 'ok' } } else { 'muted' }
-    $gpuTempCls = if ($therm -and $null -ne $therm.gpu_temp_c) { if ([double]$therm.gpu_temp_c -ge 85) { 'fail' } elseif ([double]$therm.gpu_temp_c -ge 75) { 'warn' } else { 'ok' } } else { 'muted' }
+    $cpuTempVal = if ($therm) { ToD $therm.cpu_temp_c $null } else { $null }
+    $gpuTempVal = if ($therm) { ToD $therm.gpu_temp_c $null } else { $null }
+    $cpuTempStr = if ($therm -and $null -ne $therm.cpu_temp_c) { "$(Esc $therm.cpu_temp_c) &deg;C" } else { 'N/A' }
+    $gpuTempStr = if ($therm -and $null -ne $therm.gpu_temp_c) { "$(Esc $therm.gpu_temp_c) &deg;C" } else { 'N/A' }
+    $cpuTempCls = if ($null -ne $cpuTempVal) { if ($cpuTempVal -ge 90) { 'fail' } elseif ($cpuTempVal -ge 80) { 'warn' } else { 'ok' } } else { 'muted' }
+    $gpuTempCls = if ($null -ne $gpuTempVal) { if ($gpuTempVal -ge 85) { 'fail' } elseif ($gpuTempVal -ge 75) { 'warn' } else { 'ok' } } else { 'muted' }
     $thermBody = if ($therm -and $therm.available) {
         $tNote = if ($therm.note) { "<div class=`"card-foot`">$(Esc $therm.note)</div>" } else { '' }
-        $tGpuUtil = if ($null -ne $therm.gpu_util_pct) { " &bull; $($therm.gpu_util_pct)% load" } else { '' }
+        $tGpuUtil = if ($null -ne $therm.gpu_util_pct) { " &bull; $(Esc $therm.gpu_util_pct)% load" } else { '' }
         "<div class=`"mini-rows`">" +
         "<div class=`"mr`"><span>CPU</span><strong class=`"$cpuTempCls`">$cpuTempStr</strong></div>" +
         "<div class=`"mr`"><span>CPU Sensor</span><strong class=`"muted`" style=`"font-weight:400;font-size:0.78rem;`">$(if($therm.cpu_source){Esc $therm.cpu_source}else{'N/A'})</strong></div>" +
@@ -409,7 +498,7 @@ if ($hm) {
   <div class="stack">
     <div class="card">
       <div class="card-head"><h3>Memory Pressure</h3><span class="chip">$(Esc $mem.commit_pct)% commit</span></div>
-      <div class="bar-wrap"><div class="bar-head"><span>Committed / Limit</span><strong>$(Esc $mem.committed_mb) / $(Esc $mem.commit_limit_mb) MB</strong></div><div class="bar"><div class="$commitBarCls" style="width:${commitPctNum}%"></div></div></div>
+      <div class="bar-wrap"><div class="bar-head"><span>Committed / Limit</span><strong>$(Esc $mem.committed_mb) / $(Esc $mem.commit_limit_mb) MB</strong></div><div class="bar"><div class="$commitBarCls" style="width:${commitPctCss}%"></div></div></div>
       <div class="metrics-row">
         <div class="mr"><span>Available RAM</span><strong>$(Esc $mem.available_mb) MB</strong></div>
         <div class="mr"><span>Total RAM</span><strong>$(Esc $mem.total_ram_mb) MB</strong></div>
@@ -475,7 +564,7 @@ $bootCardHtml
 $titleLabel = if ($isAuditOnly) { "Read-Only Audit &mdash; $(Esc $hostName)" } else { "Debloat Report &mdash; $(Esc $hostName)" }
 $badgeText  = if ($isAuditOnly) { 'Read-only' } else { [string]$m.status }
 $badgeClass = if ($isAuditOnly) { 'pill-ok' } elseif ($m.status -eq 'completed') { 'pill-ok' } else { 'pill-warn' }
-$subDate    = if ($ap -and $ap.timestamp) { try { ([datetime]$ap.timestamp).ToString('yyyy-MM-dd HH:mm') } catch { Esc $ap.timestamp } } else { Get-Date -Format 'yyyy-MM-dd HH:mm' }
+$subDate    = if ($ap -and $ap.timestamp) { FmtDate $ap.timestamp 'yyyy-MM-dd HH:mm' } else { (Get-Date).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
 $subLine    = if ($isCombined) { "$(Esc $ap.os_version) &bull; Mode: $(Esc $m.mode) &bull; $subDate" } elseif ($ap) { "$(Esc $ap.os_version) &bull; Audit-only &bull; $subDate" } elseif ($m) { "Mode: $(Esc $m.mode) &bull; Target: $(Esc $m.target) &bull; $subDate" } else { "Audit-only &bull; $subDate" }
 
 $auditOnlyBanner = ''
@@ -525,7 +614,7 @@ $($apStepPills.ToString())
 
 $kpisHtml = if ($ap -and $isAuditOnly) {
     $kpiAoTemp = if ($hm -and $hm.thermals -and ($null -ne $hm.thermals.cpu_temp_c -or $null -ne $hm.thermals.gpu_temp_c)) {
-        "$(if($null -ne $hm.thermals.cpu_temp_c){"$($hm.thermals.cpu_temp_c)&deg;"}else{'N/A'}) / $(if($null -ne $hm.thermals.gpu_temp_c){"$($hm.thermals.gpu_temp_c)&deg;"}else{'N/A'})"
+        "$(if($null -ne $hm.thermals.cpu_temp_c){"$(Esc $hm.thermals.cpu_temp_c)&deg;"}else{'N/A'}) / $(if($null -ne $hm.thermals.gpu_temp_c){"$(Esc $hm.thermals.gpu_temp_c)&deg;"}else{'N/A'})"
     } else { 'N/A' }
     $kpiAoTempSub = if ($hm -and $hm.thermals -and $hm.thermals.available) { 'CPU / GPU (&deg;C)' } else { 'No sensors exposed' }
     @"
@@ -559,28 +648,28 @@ $kpisHtml = if ($ap -and $isAuditOnly) {
     @"
     <div class="kpi">
       <div class="k">Health Score</div>
-      <div class="v">$(if($null -ne $hsBefore){$hsBefore}else{'?'}) &rarr; $(if($null -ne $hsAfter){$hsAfter}else{'?'})</div>
+      <div class="v">$(if($null -ne $hsBefore){Esc $hsBefore}else{'?'}) &rarr; $(if($null -ne $hsAfter){Esc $hsAfter}else{'?'})</div>
       <div class="d">$(Format-Delta $hsBefore $hsAfter 'pts')</div>
     </div>
     <div class="kpi">
       <div class="k">Free RAM</div>
-      <div class="v">$(if($null -ne $ramAfter){"$ramAfter MB"}else{'?'})</div>
+      <div class="v">$(if($null -ne $ramAfter){"$(Esc $ramAfter) MB"}else{'?'})</div>
       <div class="d">$(Format-Delta $ramBefore $ramAfter 'MB')</div>
     </div>
     <div class="kpi">
       <div class="k">Free C: Space</div>
-      <div class="v">$(if($null -ne $cAfter){"$cAfter GB"}else{'?'})</div>
+      <div class="v">$(if($null -ne $cAfter){"$(Esc $cAfter) GB"}else{'?'})</div>
       <div class="d">$(Format-Delta $cBefore $cAfter 'GB')</div>
     </div>
     <div class="kpi">
       <div class="k">Steps Done</div>
       <div class="v">$doneCount / $totalSteps</div>
-      <div class="d">$(if($m.plan.approved){'Plan verified'}else{'Draft'})</div>
+      <div class="d">$(if($m.plan -and $m.plan.approved){'Plan verified'}else{'Draft'})</div>
     </div>
 "@
 } elseif ($hm) {
     $kpiTempVal = if ($hm.thermals -and ($null -ne $hm.thermals.cpu_temp_c -or $null -ne $hm.thermals.gpu_temp_c)) {
-        "$(if($null -ne $hm.thermals.cpu_temp_c){"$($hm.thermals.cpu_temp_c)&deg;"}else{'N/A'}) / $(if($null -ne $hm.thermals.gpu_temp_c){"$($hm.thermals.gpu_temp_c)&deg;"}else{'N/A'})"
+        "$(if($null -ne $hm.thermals.cpu_temp_c){"$(Esc $hm.thermals.cpu_temp_c)&deg;"}else{'N/A'}) / $(if($null -ne $hm.thermals.gpu_temp_c){"$(Esc $hm.thermals.gpu_temp_c)&deg;"}else{'N/A'})"
     } else { 'N/A' }
     $kpiTempSub = if ($hm.thermals -and $hm.thermals.available) { 'CPU / GPU (&deg;C)' } else { 'No sensors exposed' }
     @"
@@ -606,7 +695,7 @@ $kpisHtml = if ($ap -and $isAuditOnly) {
     </div>
     <div class="kpi">
       <div class="k">Battery</div>
-      <div class="v">$(if($hm.battery.present -and $null -ne $hm.battery.full_charge_mwh){"$($hm.battery.full_charge_mwh) mWh"}elseif($hm.battery.present){"$($hm.battery.charge_pct)%"}else{'N/A'})</div>
+      <div class="v">$(if($hm.battery.present -and $null -ne $hm.battery.full_charge_mwh){"$(Esc $hm.battery.full_charge_mwh) mWh"}elseif($hm.battery.present){"$(Esc $hm.battery.charge_pct)%"}else{'N/A'})</div>
       <div class="d">$(if($hm.battery.present){"$(Esc $hm.battery.status)"}else{'Desktop / AC'})</div>
     </div>
 "@
@@ -647,21 +736,24 @@ $($stepPills.ToString())
 } else { '' }
 
 function Format-CmpDelta($prevVal, $currVal, [string]$Unit, [string]$Better) {
-    if ($null -eq $prevVal -or $null -eq $currVal) { return '<span class="muted">&mdash;</span>' }
-    $d = [math]::Round(([double]$currVal - [double]$prevVal), 1)
-    if ($d -eq 0) { return "<span class=`"muted`">0 $Unit</span>" }
+    $p = ToD $prevVal $null
+    $c = ToD $currVal $null
+    if ($null -eq $p -or $null -eq $c) { return '<span class="muted">&mdash;</span>' }
+    $d = [math]::Round(($c - $p), 1)
+    if ($d -eq 0) { return "<span class=`"muted`">0 $(Esc $Unit)</span>" }
     $sign = if ($d -gt 0) { '+' } else { '' }
+    $dStr = $d.ToString([Globalization.CultureInfo]::InvariantCulture)
     $cls = if ($Better -eq 'higher') {
         if ($d -gt 0) { 'ok' } else { 'warn' }
     } elseif ($Better -eq 'lower') {
         if ($d -lt 0) { 'ok' } else { 'warn' }
     } else { 'muted' }
-    return "<span class=`"$cls`" style=`"font-weight:600;`">${sign}${d} $Unit</span>"
+    return "<span class=`"$cls`" style=`"font-weight:600;`">${sign}${dStr} $(Esc $Unit)</span>"
 }
 
 function Format-CmpVal($val, [string]$Unit) {
     if ($null -eq $val) { return '&mdash;' }
-    return "$val $Unit".Trim()
+    return ("$(Esc $val) $(Esc $Unit)").Trim()
 }
 
 function Get-SnapStateArr($Snap, [string]$Field) {
@@ -702,9 +794,9 @@ $netDiagSection = ''
 if ($netDiag) {
     $ndStatus = [string]$netDiag.diagnosis.status
     $ndCls = if ($ndStatus -eq 'Healthy') { 'ok' } elseif ($ndStatus -match 'Degradation|ICMP|DNS') { 'warn' } else { 'fail' }
-    $ndGwTxt  = if ($null -ne $netDiag.gateway_ping.avg_ms) { "$($netDiag.gateway_ping.avg_ms) ms" } else { 'N/A' }
-    $ndExtTxt = if ($null -ne $netDiag.external_ping.avg_ms) { "$($netDiag.external_ping.avg_ms) ms" } else { 'N/A' }
-    $ndDnsTxt = if ($null -ne $netDiag.dns_avg_ms) { "$($netDiag.dns_avg_ms) ms" } else { 'Failed' }
+    $ndGwTxt  = if ($null -ne $netDiag.gateway_ping.avg_ms) { "$(Esc $netDiag.gateway_ping.avg_ms) ms" } else { 'N/A' }
+    $ndExtTxt = if ($null -ne $netDiag.external_ping.avg_ms) { "$(Esc $netDiag.external_ping.avg_ms) ms" } else { 'N/A' }
+    $ndDnsTxt = if ($null -ne $netDiag.dns_avg_ms) { "$(Esc $netDiag.dns_avg_ms) ms" } else { 'Failed' }
 
     $ndAdapterRows = if (@($netDiag.adapters).Count -gt 0) {
         (@($netDiag.adapters) | ForEach-Object {
@@ -798,7 +890,8 @@ if ($stDiag) {
 
     $stVolRows = if (@($stDiag.volumes).Count -gt 0) {
         (@($stDiag.volumes) | ForEach-Object {
-            $fCls = if ($null -ne $_.free_pct -and [double]$_.free_pct -lt 15) { 'warn' } else { 'ok' }
+            $fp = ToD $_.free_pct $null
+            $fCls = if ($null -ne $fp -and $fp -lt 15) { 'warn' } else { 'ok' }
             "<tr><td><strong>$(Esc $_.drive)</strong> $(Esc $_.label)</td><td>$(Esc $_.filesystem)</td><td class=`"num`">$(Esc $_.size_gb) GB</td><td class=`"num`">$(Esc $_.free_gb) GB</td><td class=`"num $fCls`">$(Esc $_.free_pct)%</td><td class=`"muted`">$(Esc $_.health)</td></tr>"
         }) -join "`n"
     } else { '<tr><td colspan="6" class="muted">No volumes reported.</td></tr>' }
@@ -820,8 +913,8 @@ if ($stDiag) {
       <p class="section-note">$stNote</p>
       <section class="kpis">
         <div class="kpi"><div class="k">Physical Disks</div><div class="v">$(Esc $stDiag.summary.disk_count)</div><div class="d">$(Esc $stDiag.summary.volume_count) volume(s)</div></div>
-        <div class="kpi"><div class="k">NTFS Events ($(Esc $stDiag.days_back)d)</div><div class="v $(if([int]$stDiag.summary.ntfs_event_count -gt 0){'warn'}else{'ok'})">$(Esc $stDiag.summary.ntfs_event_count)</div><div class="d">filesystem log entries</div></div>
-        <div class="kpi"><div class="k">Storage Events ($(Esc $stDiag.days_back)d)</div><div class="v $(if([int]$stDiag.summary.storage_event_count -gt 0){'warn'}else{'ok'})">$(Esc $stDiag.summary.storage_event_count)</div><div class="d">disk/controller/volsnap</div></div>
+        <div class="kpi"><div class="k">NTFS Events ($(Esc $stDiag.days_back)d)</div><div class="v $(if((ToI $stDiag.summary.ntfs_event_count) -gt 0){'warn'}else{'ok'})">$(Esc $stDiag.summary.ntfs_event_count)</div><div class="d">filesystem log entries</div></div>
+        <div class="kpi"><div class="k">Storage Events ($(Esc $stDiag.days_back)d)</div><div class="v $(if((ToI $stDiag.summary.storage_event_count) -gt 0){'warn'}else{'ok'})">$(Esc $stDiag.summary.storage_event_count)</div><div class="d">disk/controller/volsnap</div></div>
         <div class="kpi"><div class="k">Total Events</div><div class="v">$(Esc $stDiag.summary.total_events)</div><div class="d">last $(Esc $stDiag.days_back) days</div></div>
       </section>
       <h2>Physical Disks, SMART &amp; SSD Life</h2>
@@ -900,7 +993,7 @@ if ($ne) {
       <section class="kpis kpis-5">
         <div class="kpi"><div class="k">TCP Listeners</div><div class="v">$(Esc $ne.summary.tcp_listen_count)</div><div class="d">$(Esc $ne.summary.non_localhost_tcp) non-localhost</div></div>
         <div class="kpi"><div class="k">UDP Endpoints</div><div class="v">$(Esc $ne.summary.udp_endpoint_count)</div><div class="d">observable</div></div>
-        <div class="kpi"><div class="k">Flagged</div><div class="v $(if([int]$ne.summary.flagged_count -gt 0){'warn'}else{'ok'})">$(Esc $ne.summary.flagged_count)</div><div class="d">mgmt / unexpected</div></div>
+        <div class="kpi"><div class="k">Flagged</div><div class="v $(if((ToI $ne.summary.flagged_count) -gt 0){'warn'}else{'ok'})">$(Esc $ne.summary.flagged_count)</div><div class="d">mgmt / unexpected</div></div>
         <div class="kpi"><div class="k">Inbound Allow</div><div class="v">$neFwCountTxt</div><div class="d">$neFwSubTxt</div></div>
         <div class="kpi"><div class="k">Net Profiles</div><div class="v">$(@($ne.network_profiles).Count)</div><div class="d">active interface(s)</div></div>
       </section>
@@ -961,7 +1054,7 @@ if ($secCfg) {
       <p class="section-note">$scNote</p>
       <section class="kpis">
         <div class="kpi"><div class="k">OK</div><div class="v ok">$(Esc $secCfg.summary.ok_count)</div><div class="d">checks passed</div></div>
-        <div class="kpi"><div class="k">Warnings</div><div class="v $(if([int]$secCfg.summary.warn_count -gt 0){'warn'}else{'ok'})">$(Esc $secCfg.summary.warn_count)</div><div class="d">review recommended</div></div>
+        <div class="kpi"><div class="k">Warnings</div><div class="v $(if((ToI $secCfg.summary.warn_count) -gt 0){'warn'}else{'ok'})">$(Esc $secCfg.summary.warn_count)</div><div class="d">review recommended</div></div>
         <div class="kpi"><div class="k">Info</div><div class="v">$(Esc $secCfg.summary.info_count)</div><div class="d">informational</div></div>
         <div class="kpi"><div class="k">Unavailable</div><div class="v">$(Esc $secCfg.summary.unavailable_count)</div><div class="d">admin / unsupported</div></div>
       </section>
@@ -1013,10 +1106,10 @@ if ($persistData) {
         <span class="section-meta">$($psAll.Count) total entries</span>
       </div>
       <section class="kpis kpis-5">
-        <div class="kpi"><div class="k">Flagged</div><div class="v $(if([int]$persistData.summary.flagged_count -gt 0){'warn'}else{'ok'})">$(Esc $persistData.summary.flagged_count)</div><div class="d">review recommended</div></div>
-        <div class="kpi"><div class="k">Run / Startup</div><div class="v">$([int]$persistData.summary.run_entries_count + [int]$persistData.summary.startup_files_count)</div><div class="d">$(Esc $persistData.summary.run_entries_count) Run, $(Esc $persistData.summary.startup_files_count) folder</div></div>
-        <div class="kpi"><div class="k">Tasks / Services</div><div class="v">$([int]$persistData.summary.scheduled_tasks + [int]$persistData.summary.auto_services)</div><div class="d">$(Esc $persistData.summary.scheduled_tasks) tasks, $(Esc $persistData.summary.auto_services) svcs</div></div>
-        <div class="kpi"><div class="k">WMI Subs</div><div class="v $(if([int]$persistData.summary.wmi_subscriptions -gt 0){'warn'}else{'ok'})">$(Esc $persistData.summary.wmi_subscriptions)</div><div class="d">event consumers/filters</div></div>
+        <div class="kpi"><div class="k">Flagged</div><div class="v $(if((ToI $persistData.summary.flagged_count) -gt 0){'warn'}else{'ok'})">$(Esc $persistData.summary.flagged_count)</div><div class="d">review recommended</div></div>
+        <div class="kpi"><div class="k">Run / Startup</div><div class="v">$((ToI $persistData.summary.run_entries_count) + (ToI $persistData.summary.startup_files_count))</div><div class="d">$(Esc $persistData.summary.run_entries_count) Run, $(Esc $persistData.summary.startup_files_count) folder</div></div>
+        <div class="kpi"><div class="k">Tasks / Services</div><div class="v">$((ToI $persistData.summary.scheduled_tasks) + (ToI $persistData.summary.auto_services))</div><div class="d">$(Esc $persistData.summary.scheduled_tasks) tasks, $(Esc $persistData.summary.auto_services) svcs</div></div>
+        <div class="kpi"><div class="k">WMI Subs</div><div class="v $(if((ToI $persistData.summary.wmi_subscriptions) -gt 0){'warn'}else{'ok'})">$(Esc $persistData.summary.wmi_subscriptions)</div><div class="d">event consumers/filters</div></div>
         <div class="kpi"><div class="k">Signatures Checked</div><div class="v">$(Esc $persistData.summary.signatures_checked)</div><div class="d">Winlogon anom: $(Esc $persistData.summary.winlogon_anomalies)</div></div>
       </section>
       <h2>Flagged Persistence Items</h2>
@@ -1076,10 +1169,10 @@ if ($appHyg) {
       <p class="section-note">$ahNote</p>
       <section class="kpis kpis-5">
         <div class="kpi"><div class="k">Installed Apps</div><div class="v">$(Esc $appHyg.summary.installed_count)</div><div class="d">$(Esc $appHyg.outdated_status)</div></div>
-        <div class="kpi"><div class="k">EOL / Known Risk</div><div class="v $(if([int]$appHyg.summary.risk_count -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.risk_count)</div><div class="d">offline heuristic</div></div>
+        <div class="kpi"><div class="k">EOL / Known Risk</div><div class="v $(if((ToI $appHyg.summary.risk_count) -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.risk_count)</div><div class="d">offline heuristic</div></div>
         <div class="kpi"><div class="k">Remote Access</div><div class="v">$(Esc $appHyg.summary.remote_access)</div><div class="d">VPN / SSH / remote</div></div>
-        <div class="kpi"><div class="k">PUPs</div><div class="v $(if([int]$appHyg.summary.pup_count -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.pup_count)</div><div class="d">flagged matches</div></div>
-        <div class="kpi"><div class="k">Unsigned Sensitive</div><div class="v $(if([int]$appHyg.summary.unsigned_sensitive -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.unsigned_sensitive)</div><div class="d">$(Esc $appHyg.summary.extensions_count) browser ext(s)</div></div>
+        <div class="kpi"><div class="k">PUPs</div><div class="v $(if((ToI $appHyg.summary.pup_count) -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.pup_count)</div><div class="d">flagged matches</div></div>
+        <div class="kpi"><div class="k">Unsigned Sensitive</div><div class="v $(if((ToI $appHyg.summary.unsigned_sensitive) -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.unsigned_sensitive)</div><div class="d">$(Esc $appHyg.summary.extensions_count) browser ext(s)</div></div>
       </section>
       <h2>Flagged Applications (Known Risk / Remote Access / PUPs)</h2>
       <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
@@ -1144,8 +1237,8 @@ if ($secEvt) {
       </div>
       <section class="kpis">
         <div class="kpi"><div class="k">Logs Inspected</div><div class="v">$(Esc $secEvt.summary.logs_inspected)</div><div class="d">Security / Defender / FW</div></div>
-        <div class="kpi"><div class="k">Warnings</div><div class="v $(if([int]$secEvt.summary.warn_count -gt 0){'warn'}else{'ok'})">$(Esc $secEvt.summary.warn_count)</div><div class="d">review recommended</div></div>
-        <div class="kpi"><div class="k">Unavailable</div><div class="v $(if([int]$secEvt.summary.unavailable_count -gt 0){'warn'}else{'ok'})">$(Esc $secEvt.summary.unavailable_count)</div><div class="d">admin / disabled log</div></div>
+        <div class="kpi"><div class="k">Warnings</div><div class="v $(if((ToI $secEvt.summary.warn_count) -gt 0){'warn'}else{'ok'})">$(Esc $secEvt.summary.warn_count)</div><div class="d">review recommended</div></div>
+        <div class="kpi"><div class="k">Unavailable</div><div class="v $(if((ToI $secEvt.summary.unavailable_count) -gt 0){'warn'}else{'ok'})">$(Esc $secEvt.summary.unavailable_count)</div><div class="d">admin / disabled log</div></div>
         <div class="kpi"><div class="k">Events Captured</div><div class="v">$(Esc $secEvt.summary.events_captured)</div><div class="d">bounded sample</div></div>
       </section>
       <h2>Event Categories</h2>
@@ -1195,14 +1288,14 @@ if ($historySnapshots.Count -gt 0) {
     if ($historySnapshots.Count -ge 2) {
         $prevSnap = $historySnapshots[$historySnapshots.Count - 2]
         $currSnap = $historySnapshots[$historySnapshots.Count - 1]
-        $prevLbl = try { ([datetime]$prevSnap.timestamp).ToString('yyyy-MM-dd HH:mm') } catch { Esc ([string]$prevSnap.timestamp) }
-        $currLbl = try { ([datetime]$currSnap.timestamp).ToString('yyyy-MM-dd HH:mm') } catch { Esc ([string]$currSnap.timestamp) }
+        $prevLbl = FmtDate $prevSnap.timestamp 'yyyy-MM-dd HH:mm'
+        $currLbl = FmtDate $currSnap.timestamp 'yyyy-MM-dd HH:mm'
         [void]$cmpRowsSb.AppendLine((Format-DiffTableHtml $prevSnap $currSnap 'Latest vs. Previous Run' "$(Esc $prevSnap.kind) ($prevLbl) &rarr; $(Esc $currSnap.kind) ($currLbl)" $metricDefs))
 
         # Dedicated "Last Debloat Impact" section when a prior debloat-before snapshot exists
         $lastDebloatBefore = @($historySnapshots | Where-Object { [string]$_.kind -eq 'debloat-before' -and $_.snapshot_id -ne $currSnap.snapshot_id }) | Select-Object -Last 1
         if ($lastDebloatBefore -and $lastDebloatBefore.snapshot_id -ne $prevSnap.snapshot_id) {
-            $dbLbl = try { ([datetime]$lastDebloatBefore.timestamp).ToString('yyyy-MM-dd HH:mm') } catch { Esc ([string]$lastDebloatBefore.timestamp) }
+            $dbLbl = FmtDate $lastDebloatBefore.timestamp 'yyyy-MM-dd HH:mm'
             [void]$cmpRowsSb.AppendLine((Format-DiffTableHtml $lastDebloatBefore $currSnap 'Last Debloat Impact' "debloat-before ($dbLbl) &rarr; $(Esc $currSnap.kind) ($currLbl)" $metricDefs))
         }
 
@@ -1229,14 +1322,16 @@ if ($historySnapshots.Count -gt 0) {
                 return (@($arr | ForEach-Object { "<li class=`"$cls`">$prefix $(Esc $_)</li>" }) -join "`n")
             }
 
-            $wheaPrev = if ($prevSnap.metrics.PSObject.Properties['whea_errors']) { $prevSnap.metrics.whea_errors } else { $null }
-            $wheaCurr = if ($currSnap.metrics.PSObject.Properties['whea_errors']) { $currSnap.metrics.whea_errors } else { $null }
-            $wheaWarnHtml = if ($null -ne $wheaPrev -and $null -ne $wheaCurr -and [int]$wheaCurr -gt [int]$wheaPrev) {
-                "<div class=`"inline-alert inline-alert-fail`" style=`"margin-bottom:12px;`"><strong>New WHEA hardware errors detected:</strong> $wheaPrev &rarr; $wheaCurr</div>"
+            $wheaPrev = if ($prevSnap.metrics -and $prevSnap.metrics.PSObject.Properties['whea_errors']) { $prevSnap.metrics.whea_errors } else { $null }
+            $wheaCurr = if ($currSnap.metrics -and $currSnap.metrics.PSObject.Properties['whea_errors']) { $currSnap.metrics.whea_errors } else { $null }
+            $wheaPrevNum = ToI $wheaPrev $null
+            $wheaCurrNum = ToI $wheaCurr $null
+            $wheaWarnHtml = if ($null -ne $wheaPrevNum -and $null -ne $wheaCurrNum -and $wheaCurrNum -gt $wheaPrevNum) {
+                "<div class=`"inline-alert inline-alert-fail`" style=`"margin-bottom:12px;`"><strong>New WHEA hardware errors detected:</strong> $(Esc $wheaPrev) &rarr; $(Esc $wheaCurr)</div>"
             } else { '' }
 
             [void]$cmpRowsSb.AppendLine(@"
-      <h2>Startup, Service &amp; Hardware Changes <span>$(Esc $prevLbl) &rarr; $(Esc $currLbl)</span></h2>
+      <h2>Startup, Service &amp; Hardware Changes <span>$prevLbl &rarr; $currLbl</span></h2>
       $wheaWarnHtml
       <div class="card posture-strip" style="margin-bottom:16px;">
         <div class="posture-col">
@@ -1267,7 +1362,7 @@ $(& $fmtList $errResolved 'ok' '-')</ul>
     $latestKeys = @(Get-SnapStateArr $latestSnap 'findings' | ForEach-Object { [string]$_.key })
     foreach ($sn in $historySnapshots) {
         $fList = Get-SnapStateArr $sn 'findings'
-        $tsStr = try { ([datetime]$sn.timestamp).ToString('yyyy-MM-dd') } catch { [string]$sn.timestamp }
+        $tsStr = FmtDate $sn.timestamp 'yyyy-MM-dd'
         $seenInRun = @{}
         foreach ($fi in $fList) {
             $fk = [string]$fi.key
@@ -1308,7 +1403,7 @@ $($recRows.ToString())
     [array]::Reverse($revSnaps)
     foreach ($sn in $revSnaps) {
         $sm = $sn.metrics
-        $tsStr = try { ([datetime]$sn.timestamp).ToString('yyyy-MM-dd HH:mm') } catch { [string]$sn.timestamp }
+        $tsStr = FmtDate $sn.timestamp 'yyyy-MM-dd HH:mm'
         $kindCls = switch ([string]$sn.kind) {
             'debloat-after'  { 'ok' }
             'debloat-before' { 'warn' }
@@ -1336,7 +1431,7 @@ $($recRows.ToString())
                 "<a href=`"$(Esc $safeFileUri)`" style=`"color:var(--accent);text-decoration:none;`">View</a>"
             }
         } else { '<span class="muted">&mdash;</span>' }
-        [void]$histRows.AppendLine("<tr><td>$(Esc $tsStr)</td><td><span class=`"$kindCls`" style=`"font-weight:600;`">$(Esc $sn.kind)</span></td><td class=`"num`">$scVal</td><td class=`"num`">$ramVal</td><td class=`"num`">$comVal</td><td class=`"num`">$cpuVal</td><td class=`"num`">$diskVal</td><td class=`"num`">$bootVal</td><td class=`"num`">$crVal</td><td class=`"num`">$rpHtml</td></tr>")
+        [void]$histRows.AppendLine("<tr><td>$tsStr</td><td><span class=`"$kindCls`" style=`"font-weight:600;`">$(Esc $sn.kind)</span></td><td class=`"num`">$scVal</td><td class=`"num`">$ramVal</td><td class=`"num`">$comVal</td><td class=`"num`">$cpuVal</td><td class=`"num`">$diskVal</td><td class=`"num`">$bootVal</td><td class=`"num`">$crVal</td><td class=`"num`">$rpHtml</td></tr>")
     }
 
     $compareSection = @"
@@ -1574,22 +1669,22 @@ $html = @"
               "<tr><td><span class=`"$sc`" style=`"font-weight:600;`">$(Esc (([string]$_.severity).ToUpper()))</span></td><td><strong>$(Esc $_.title)</strong></td><td class=`"muted`">$(Esc $_.category)</td></tr>"
           }) -join "`n"
       } else { '<tr><td colspan="3" class="muted">No issues flagged.</td></tr>' }
-      $ovCpu = if ($hm) { "$($hm.idle_cpu.avg_cpu_pct)% avg / $($hm.idle_cpu.peak_cpu_pct)% peak" } else { 'N/A' }
-      $ovRam = if ($hm) { "$($hm.memory.commit_pct)% ($($hm.memory.available_mb) MB free)" } else { 'N/A' }
-      $ovBoot = if ($hm -and $hm.boot -and $null -ne $hm.boot.latest_boot_s) { "$($hm.boot.latest_boot_s)s (main $($hm.boot.main_path_s)s)" } else { 'N/A' }
-      $ovCrashes = if ($hm) { "$($hm.reliability.application_crashes) in $($hm.reliability.days_back)d" } else { 'N/A' }
-      $ovBat = if ($hm -and $hm.battery -and $hm.battery.present) { "$($hm.battery.charge_pct)% ($($hm.battery.status))" } else { 'AC / Desktop' }
-      $ovCpuTemp = if ($hm -and $hm.thermals -and $null -ne $hm.thermals.cpu_temp_c) { "$($hm.thermals.cpu_temp_c) &deg;C" } else { 'N/A' }
-      $ovGpuTemp = if ($hm -and $hm.thermals -and $null -ne $hm.thermals.gpu_temp_c) { "$($hm.thermals.gpu_temp_c) &deg;C" } else { 'N/A' }
-      $ovDiskPct = [math]::Min(100, [math]::Max(0, 100 - [double]$ap.c_free_pct))
+      $ovCpu = if ($hm -and $hm.idle_cpu) { "$(Esc $hm.idle_cpu.avg_cpu_pct)% avg / $(Esc $hm.idle_cpu.peak_cpu_pct)% peak" } else { 'N/A' }
+      $ovRam = if ($hm -and $hm.memory) { "$(Esc $hm.memory.commit_pct)% ($(Esc $hm.memory.available_mb) MB free)" } else { 'N/A' }
+      $ovBoot = if ($hm -and $hm.boot -and $null -ne $hm.boot.latest_boot_s) { "$(Esc $hm.boot.latest_boot_s)s (main $(Esc $hm.boot.main_path_s)s)" } else { 'N/A' }
+      $ovCrashes = if ($hm -and $hm.reliability) { "$(Esc $hm.reliability.application_crashes) in $(Esc $hm.reliability.days_back)d" } else { 'N/A' }
+      $ovBat = if ($hm -and $hm.battery -and $hm.battery.present) { "$(Esc $hm.battery.charge_pct)% ($(Esc $hm.battery.status))" } else { 'AC / Desktop' }
+      $ovCpuTemp = if ($hm -and $hm.thermals -and $null -ne $hm.thermals.cpu_temp_c) { "$(Esc $hm.thermals.cpu_temp_c) &deg;C" } else { 'N/A' }
+      $ovGpuTemp = if ($hm -and $hm.thermals -and $null -ne $hm.thermals.gpu_temp_c) { "$(Esc $hm.thermals.gpu_temp_c) &deg;C" } else { 'N/A' }
+      $ovDiskPct = ClampPct (100.0 - (ToD $ap.c_free_pct 0.0))
       $hasSysNet = [bool]($storageDiagSection -or $netDiagSection)
       $hasSecurity = [bool]($securityConfigSection -or $networkExposureSection -or $persistSection -or $appHygSection -or $secEvtSection)
       $secFlags = 0
-      if ($ne -and $ne.summary) { $secFlags += [int]$ne.summary.flagged_count }
-      if ($secCfg -and $secCfg.summary) { $secFlags += [int]$secCfg.summary.warn_count }
-      if ($persistData -and $persistData.summary) { $secFlags += [int]$persistData.summary.flagged_count }
-      if ($appHyg -and $appHyg.summary) { $secFlags += [int]$appHyg.summary.risk_count + [int]$appHyg.summary.pup_count }
-      if ($secEvt -and $secEvt.summary) { $secFlags += [int]$secEvt.summary.warn_count }
+      if ($ne -and $ne.summary) { $secFlags += ToI $ne.summary.flagged_count }
+      if ($secCfg -and $secCfg.summary) { $secFlags += ToI $secCfg.summary.warn_count }
+      if ($persistData -and $persistData.summary) { $secFlags += ToI $persistData.summary.flagged_count }
+      if ($appHyg -and $appHyg.summary) { $secFlags += (ToI $appHyg.summary.risk_count) + (ToI $appHyg.summary.pup_count) }
+      if ($secEvt -and $secEvt.summary) { $secFlags += ToI $secEvt.summary.warn_count }
       $secLabel = if ($secFlags -gt 0) { "Security ($secFlags)" } else { 'Security' }
       $ovDebloatExtra = if ($isCombined) {
           "`n$beforeAfterSection`n$highlightsSection`n$notesSection`n$stepsSection"
@@ -1624,7 +1719,7 @@ $kpisHtml
             <table class="mini">
               <thead><tr><th>Metric</th><th class="num">Value</th></tr></thead>
               <tbody>
-                <tr><td><strong>Disk C: Used</strong></td><td class="num">$([math]::Round($ovDiskPct,1))% ($(Esc $ap.c_free_gb) GB free)</td></tr>
+                <tr><td><strong>Disk C: Used</strong></td><td class="num">$(FmtNum $ovDiskPct 1)% ($(Esc $ap.c_free_gb) GB free)</td></tr>
                 <tr><td><strong>Memory Commit</strong></td><td class="num">$ovRam</td></tr>
                 <tr><td><strong>Idle CPU</strong></td><td class="num">$ovCpu</td></tr>
                 <tr><td><strong>CPU Temp</strong></td><td class="num">$ovCpuTemp</td></tr>
@@ -1731,7 +1826,7 @@ $stepsSection
 
   <footer>
     <span>winspect</span>
-    <span>$(Get-Date -Format 'yyyy-MM-dd HH:mm')</span>
+    <span>$((Get-Date).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))</span>
   </footer>
 </div>
 </body>
@@ -1740,8 +1835,22 @@ $stepsSection
 
 try {
     [IO.File]::WriteAllText($OutPath, $html, (New-Object Text.UTF8Encoding($false)))
+    Write-Output "REPORT_GENERATED: $OutPath"
 } catch {
-    Write-Output "[ERROR] Failed to write report to '$OutPath': $($_.Exception.Message)"
-    exit 1
+    $primaryErr = $_.Exception.Message
+    Write-Warning "Failed to write report to '$OutPath' ($primaryErr); falling back to temp directory."
+    $fallbackDir = Join-Path ([IO.Path]::GetTempPath()) 'winspect-reports'
+    try {
+        if (-not (Test-Path -LiteralPath $fallbackDir)) {
+            New-Item -Path $fallbackDir -ItemType Directory -Force | Out-Null
+        }
+        $fallbackBase = [IO.Path]::GetFileNameWithoutExtension($OutPath)
+        if (-not $fallbackBase) { $fallbackBase = 'winspect' }
+        $fallbackPath = Get-UniqueReportPath -Directory $fallbackDir -BaseName $fallbackBase
+        [IO.File]::WriteAllText($fallbackPath, $html, (New-Object Text.UTF8Encoding($false)))
+        Write-Output "REPORT_GENERATED: $fallbackPath"
+    } catch {
+        Write-Output "[ERROR] Failed to write report to '$OutPath' ($primaryErr) and fallback failed: $($_.Exception.Message)"
+        exit 1
+    }
 }
-Write-Output "REPORT_GENERATED: $OutPath"

@@ -62,10 +62,65 @@ $knownPorts = @{
 $mgmtPorts = @(21, 22, 23, 139, 445, 1433, 2375, 2376, 3306, 3389, 5432, 5900, 5985, 5986, 6379, 27017)
 
 function Get-BindingScope([string]$Address) {
-    if (-not $Address) { return 'Unknown' }
-    if ($Address -in @('127.0.0.1', '::1', '::ffff:127.0.0.1') -or $Address -match '^127\.') { return 'Localhost' }
-    if ($Address -in @('0.0.0.0', '::', '*')) { return 'All-Interfaces' }
+    if ([string]::IsNullOrWhiteSpace($Address)) { return 'Unknown' }
+    $clean = $Address.Trim()
+    if ($clean -eq '*') { return 'All-Interfaces' }
+    if ($clean.StartsWith('[') -and $clean.EndsWith(']') -and $clean.Length -ge 2) {
+        $clean = $clean.Substring(1, $clean.Length - 2)
+    }
+    $pctIdx = $clean.IndexOf('%')
+    if ($pctIdx -ge 0) { $clean = $clean.Substring(0, $pctIdx) }
+    if ([string]::IsNullOrWhiteSpace($clean)) { return 'Unknown' }
+    [System.Net.IPAddress]$ip = $null
+    if (-not [System.Net.IPAddress]::TryParse($clean, [ref]$ip)) {
+        return 'Unknown'
+    }
+    if ($ip.IsIPv4MappedToIPv6) {
+        $ip = $ip.MapToIPv4()
+    }
+    if ([System.Net.IPAddress]::IsLoopback($ip)) { return 'Localhost' }
+    if ($ip.Equals([System.Net.IPAddress]::Any) -or $ip.Equals([System.Net.IPAddress]::IPv6Any)) {
+        return 'All-Interfaces'
+    }
     return 'LAN-Bound'
+}
+
+function ConvertFrom-NetstatOutput([string[]]$Lines) {
+    $tcp = New-Object System.Collections.Generic.List[object]
+    $udp = New-Object System.Collections.Generic.List[object]
+    if (-not $Lines) {
+        return [PSCustomObject]@{ tcp = @(); udp = @() }
+    }
+    foreach ($raw in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        $cols = $raw.Trim() -split '\s+'
+        if ($cols.Count -lt 4) { continue }
+        $proto = $cols[0].ToUpperInvariant()
+        if ($proto -eq 'TCP' -and $cols.Count -ge 5) {
+            $localEp = $cols[1]
+            $foreignEp = $cols[2]
+            $pidStr = $cols[4]
+            if ($foreignEp -notmatch ':0$') { continue }
+            $epIdx = $localEp.LastIndexOf(':')
+            if ($epIdx -le 0) { continue }
+            $addr = $localEp.Substring(0, $epIdx).Trim('[', ']')
+            $port = 0; $procId = 0
+            if (-not [int]::TryParse($localEp.Substring($epIdx + 1), [ref]$port)) { continue }
+            [void][int]::TryParse($pidStr, [ref]$procId)
+            [void]$tcp.Add([PSCustomObject]@{ LocalAddress = $addr; LocalPort = $port; OwningProcess = $procId })
+        } elseif ($proto -eq 'UDP' -and $cols.Count -ge 4) {
+            $localEp = $cols[1]
+            $pidStr = $cols[3]
+            $epIdx = $localEp.LastIndexOf(':')
+            if ($epIdx -le 0) { continue }
+            $addr = $localEp.Substring(0, $epIdx).Trim('[', ']')
+            $port = 0; $procId = 0
+            if (-not [int]::TryParse($localEp.Substring($epIdx + 1), [ref]$port)) { continue }
+            [void][int]::TryParse($pidStr, [ref]$procId)
+            [void]$udp.Add([PSCustomObject]@{ LocalAddress = $addr; LocalPort = $port; OwningProcess = $procId })
+        }
+    }
+    return [PSCustomObject]@{ tcp = $tcp.ToArray(); udp = $udp.ToArray() }
 }
 
 # Build PID -> Process & Service maps
@@ -102,10 +157,11 @@ function ConvertTo-EndpointRecord([string]$Protocol, [string]$Address, [int]$Por
     $flags = New-Object System.Collections.Generic.List[string]
     if ($scope -ne 'Localhost' -and $mgmtPorts -contains $Port) { [void]$flags.Add('ExposedMgmtPort') }
     if ($Protocol -eq 'TCP') {
-        if ($scope -ne 'Localhost' -and $pInfo.path -and $pInfo.path -match '\\Temp\\|\\Downloads\\|\\AppData\\Local\\Temp\\') {
+        $normPath = if ($pInfo.path) { ([string]$pInfo.path) -replace '/', '\' } else { '' }
+        if ($scope -ne 'Localhost' -and $normPath -and $normPath -match '(?i)\\(Temp|Downloads|AppData\\Local\\Temp)(\\|$)') {
             [void]$flags.Add('SuspiciousPath')
         }
-        if ($scope -ne 'Localhost' -and $pInfo.name -eq 'Unknown' -and $OwningProcess -ne 4) {
+        if ($scope -ne 'Localhost' -and $pInfo.name -eq 'Unknown' -and $OwningProcess -notin @(0, 4)) {
             [void]$flags.Add('UnknownOwner')
         }
     }
@@ -123,15 +179,36 @@ function ConvertTo-EndpointRecord([string]$Protocol, [string]$Address, [int]$Por
     }
 }
 
-# --- 1. Listening TCP Ports ---
-$tcpListeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-    Sort-Object LocalPort, LocalAddress |
-    ForEach-Object { ConvertTo-EndpointRecord 'TCP' ([string]$_.LocalAddress) ([int]$_.LocalPort) ([int]$_.OwningProcess) })
+# --- 1. Listening TCP Ports & 2. UDP Endpoints ---
+$fallbackNote = $null
+$hasNetTcp = $null -ne (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)
+$hasNetUdp = $null -ne (Get-Command Get-NetUDPEndpoint -ErrorAction SilentlyContinue)
+$netstatParsed = $null
+if (-not $hasNetTcp -or -not $hasNetUdp) {
+    $nsLines = @(& netstat.exe -ano 2>$null)
+    $netstatParsed = ConvertFrom-NetstatOutput $nsLines
+    $fallbackNote = 'Used netstat -ano structural fallback for missing NetTCPIP cmdlet(s).'
+}
 
-# --- 2. Listening UDP Endpoints ---
-$udpEndpoints = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue |
-    Sort-Object LocalPort, LocalAddress |
-    ForEach-Object { ConvertTo-EndpointRecord 'UDP' ([string]$_.LocalAddress) ([int]$_.LocalPort) ([int]$_.OwningProcess) })
+if ($hasNetTcp) {
+    $tcpListeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+        Sort-Object LocalPort, LocalAddress |
+        ForEach-Object { ConvertTo-EndpointRecord 'TCP' ([string]$_.LocalAddress) ([int]$_.LocalPort) ([int]$_.OwningProcess) })
+} else {
+    $tcpListeners = @($netstatParsed.tcp |
+        Sort-Object LocalPort, LocalAddress |
+        ForEach-Object { ConvertTo-EndpointRecord 'TCP' ([string]$_.LocalAddress) ([int]$_.LocalPort) ([int]$_.OwningProcess) })
+}
+
+if ($hasNetUdp) {
+    $udpEndpoints = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue |
+        Sort-Object LocalPort, LocalAddress |
+        ForEach-Object { ConvertTo-EndpointRecord 'UDP' ([string]$_.LocalAddress) ([int]$_.LocalPort) ([int]$_.OwningProcess) })
+} else {
+    $udpEndpoints = @($netstatParsed.udp |
+        Sort-Object LocalPort, LocalAddress |
+        ForEach-Object { ConvertTo-EndpointRecord 'UDP' ([string]$_.LocalAddress) ([int]$_.LocalPort) ([int]$_.OwningProcess) })
+}
 
 # --- 3. Enabled Inbound Allow Firewall Rules ---
 $fwError = $null
@@ -143,17 +220,26 @@ try {
     $fwTotal = $fwAll.Count
     $fwTruncated = ($fwTotal -gt 250)
     $fwRaw = @($fwAll | Select-Object -First 250)
-    $fwRules = @($fwRaw | ForEach-Object {
-        $pf = $_ | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
-        $af = $_ | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
-        [PSCustomObject]@{
-            name           = [string]$_.DisplayName
-            profile        = [string]$_.Profile
+    $fwSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $fwBudgetMs = 15000
+    $fwList = New-Object System.Collections.Generic.List[object]
+    foreach ($rule in $fwRaw) {
+        if ($fwSw.ElapsedMilliseconds -ge $fwBudgetMs) {
+            $fwTruncated = $true
+            break
+        }
+        $pf = $rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+        $af = $rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+        [void]$fwList.Add([PSCustomObject]@{
+            name           = [string]$rule.DisplayName
+            profile        = [string]$rule.Profile
             protocol       = if ($pf) { [string]$pf.Protocol } else { 'Any' }
             local_port     = if ($pf) { ([string]($pf.LocalPort -join ',')) } else { 'Any' }
             remote_address = if ($af) { ([string]($af.RemoteAddress -join ',')) } else { 'Any' }
-        }
-    } | Sort-Object local_port, name)
+        })
+    }
+    $fwSw.Stop()
+    $fwRules = @($fwList.ToArray() | Sort-Object local_port, name)
 } catch {
     $fwError = "Unavailable ($($_.Exception.Message.Trim()))"
 }
@@ -165,6 +251,7 @@ $result = [PSCustomObject]@{
     timestamp        = (Get-Date).ToString('o')
     hostname         = $env:COMPUTERNAME
     note             = 'A listening port is not automatically externally accessible. Firewall rules, network profiles, routing, and NAT affect actual exposure.'
+    fallback_note    = $fallbackNote
     fw_error         = $fwError
     fw_truncated     = $fwTruncated
     fw_total         = $fwTotal

@@ -24,11 +24,62 @@ if ($env:WINSPECT_AUDIT_ONLY -eq '1') {
     Write-Output "[ERROR] [AUDIT-ONLY-GUARD] backup-browsers.ps1 refused to run while AuditOnly mode is active."
     exit 2
 }
-Add-Type -AssemblyName System.Web
+if (-not $BackupRoot -or -not $BackupRoot.Trim()) {
+    Write-Output "[ERROR] BackupRoot could not be resolved (Desktop folder unavailable). Pass -BackupRoot explicitly."
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $BackupRoot)) {
+    try {
+        New-Item -Path $BackupRoot -ItemType Directory -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Output "[ERROR] Failed to create BackupRoot '$BackupRoot': $($_.Exception.Message)"
+        exit 1
+    }
+}
+
+# Low disk space check (require at least 10 MB free on target drive)
+try {
+    $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($BackupRoot))
+    if ($driveRoot -and $driveRoot -match '^[A-Za-z]:\\$') {
+        $di = New-Object IO.DriveInfo($driveRoot)
+        if ($di.IsReady -and $di.AvailableFreeSpace -lt 10MB) {
+            Write-Output ("[ERROR] Insufficient free disk space on {0} ({1} MB available; need at least 10 MB)." -f $driveRoot, [math]::Round($di.AvailableFreeSpace/1MB, 1))
+            exit 1
+        }
+    }
+} catch {}
 
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $destRoot = Join-Path $BackupRoot "BrowserBackup_$stamp"
 $backedUpCount = 0
+
+function Copy-FileShared([string]$Src, [string]$DstDir) {
+    if (-not (Test-Path -LiteralPath $Src)) { return $false }
+    try {
+        Copy-Item -LiteralPath $Src -Destination $DstDir -Force -ErrorAction Stop
+        return $true
+    } catch {
+        # Fallback for locked files (e.g. open browser SQLite databases)
+        try {
+            $dstFile = Join-Path $DstDir ([IO.Path]::GetFileName($Src))
+            $inStream = New-Object IO.FileStream($Src, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            try {
+                $outStream = New-Object IO.FileStream($dstFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $inStream.CopyTo($outStream)
+                } finally {
+                    $outStream.Dispose()
+                }
+            } finally {
+                $inStream.Dispose()
+            }
+            return $true
+        } catch {
+            Write-Output ("[WARN] Skipped locked/unreadable file '{0}': {1}" -f $Src, $_.Exception.Message)
+            return $false
+        }
+    }
+}
 
 function Protect-BackupDir($Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -65,12 +116,12 @@ function Export-ChromiumBookmarksHtml($BookmarksJsonPath, $OutHtmlPath) {
             $pad = ' ' * ($indent * 4)
             if ($node.type -eq 'url') {
                 $script:urlCount++
-                $u  = [Web.HttpUtility]::HtmlEncode($node.url)
-                $n  = [Web.HttpUtility]::HtmlEncode($node.name)
+                $u  = [System.Net.WebUtility]::HtmlEncode([string]$node.url)
+                $n  = [System.Net.WebUtility]::HtmlEncode([string]$node.name)
                 $ts = Convert-ChromeTsToUnix $node.date_added
                 [void]$sb.AppendLine("$pad<DT><A HREF=`"$u`" ADD_DATE=`"$ts`">$n</A>")
             } elseif ($node.type -eq 'folder') {
-                $n   = [Web.HttpUtility]::HtmlEncode($node.name)
+                $n   = [System.Net.WebUtility]::HtmlEncode([string]$node.name)
                 $ts  = Convert-ChromeTsToUnix $node.date_added
                 $mod = Convert-ChromeTsToUnix $node.date_modified
                 $bar = if ($isBar) { ' PERSONAL_TOOLBAR_FOLDER="true"' } else { '' }
@@ -110,12 +161,12 @@ $chromiumBrowsers = @(
 $chromiumFiles = @('Bookmarks','Bookmarks.bak','Preferences','Secure Preferences')
 
 foreach ($b in $chromiumBrowsers) {
-    if (-not (Test-Path $b.Path)) { continue }
+    if (-not (Test-Path -LiteralPath $b.Path)) { continue }
 
     # Opera stores profile files directly in root; others use Default / Profile N subfolders
     $profileDirs = @(
-        if (Test-Path (Join-Path $b.Path 'Bookmarks')) { Get-Item $b.Path }
-        Get-ChildItem -Path $b.Path -Directory | Where-Object { $_.Name -match '^(Default|Profile \d+)$' }
+        if (Test-Path -LiteralPath (Join-Path $b.Path 'Bookmarks')) { Get-Item -LiteralPath $b.Path }
+        Get-ChildItem -LiteralPath $b.Path -Directory | Where-Object { $_.Name -match '^(Default|Profile \d+)$' }
     )
 
     if ($profileDirs.Count -eq 0) { continue }
@@ -124,7 +175,7 @@ foreach ($b in $chromiumBrowsers) {
     New-Item -Path $bDest -ItemType Directory -Force | Out-Null
 
     $localState = Join-Path $b.Path 'Local State'
-    if (Test-Path $localState) { Copy-Item -Path $localState -Destination $bDest -Force }
+    if (Test-Path -LiteralPath $localState) { [void](Copy-FileShared $localState $bDest) }
 
     foreach ($pd in $profileDirs) {
         $pName = if ($pd.FullName -eq $b.Path) { 'Default' } else { $pd.Name }
@@ -133,12 +184,12 @@ foreach ($b in $chromiumBrowsers) {
 
         foreach ($fn in $chromiumFiles) {
             $srcFile = Join-Path $pd.FullName $fn
-            if (Test-Path $srcFile) { Copy-Item -Path $srcFile -Destination $pDest -Force }
+            if (Test-Path -LiteralPath $srcFile) { [void](Copy-FileShared $srcFile $pDest) }
         }
 
         $bmPath = Join-Path $pd.FullName 'Bookmarks'
         $bmCount = 0
-        if (Test-Path $bmPath) {
+        if (Test-Path -LiteralPath $bmPath) {
             $htmlOut = Join-Path $pDest 'bookmarks_import.html'
             $bmCount = Export-ChromiumBookmarksHtml $bmPath $htmlOut
         }
@@ -164,21 +215,21 @@ if ($IncludeCredentials) {
 }
 
 foreach ($g in $geckoBrowsers) {
-    if (-not (Test-Path $g.Path)) { continue }
-    $profiles = Get-ChildItem -Path $g.Path -Directory
+    if (-not (Test-Path -LiteralPath $g.Path)) { continue }
+    $profiles = Get-ChildItem -LiteralPath $g.Path -Directory
     foreach ($pd in $profiles) {
-        if (-not (Test-Path (Join-Path $pd.FullName 'places.sqlite'))) { continue }
+        if (-not (Test-Path -LiteralPath (Join-Path $pd.FullName 'places.sqlite'))) { continue }
         $pDest = Join-Path (Join-Path $destRoot $g.Name) $pd.Name
         New-Item -Path $pDest -ItemType Directory -Force | Out-Null
 
         foreach ($fn in $geckoFiles) {
             $srcFile = Join-Path $pd.FullName $fn
-            if (Test-Path $srcFile) { Copy-Item -Path $srcFile -Destination $pDest -Force }
+            if (Test-Path -LiteralPath $srcFile) { [void](Copy-FileShared $srcFile $pDest) }
         }
         $bmBakDir = Join-Path $pd.FullName 'bookmarkbackups'
-        if (Test-Path $bmBakDir) {
-            $latest = Get-ChildItem $bmBakDir -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if ($latest) { Copy-Item -Path $latest.FullName -Destination $pDest -Force }
+        if (Test-Path -LiteralPath $bmBakDir) {
+            $latest = Get-ChildItem -LiteralPath $bmBakDir -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($latest) { [void](Copy-FileShared $latest.FullName $pDest) }
         }
         $backedUpCount++
         Write-Output ("[OK] {0} ({1}) -> {2}" -f $g.Name, $pd.Name, $pDest)

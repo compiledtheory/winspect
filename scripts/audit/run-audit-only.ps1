@@ -28,6 +28,8 @@ param(
     [int]$CpuSampleSeconds = 60,
     [ValidateRange(1, 90)]
     [int]$DaysBack = 30,
+    [ValidateRange(5, 3600)]
+    [int]$StepTimeoutSeconds = 900,
     [string]$RunsDir,
     [string]$OutPath
 )
@@ -45,9 +47,8 @@ if (-not $AuditOnly) {
     exit 2
 }
 
-# 2. Central execution guard: blocks all mutating/backup scripts in this process tree
-$prevAuditEnv = $env:WINSPECT_AUDIT_ONLY
-$env:WINSPECT_AUDIT_ONLY = '1'
+$script:ChildDir = $PSScriptRoot
+$script:StepTimeoutSeconds = $StepTimeoutSeconds
 $script:AuditOnlyActive = $true
 
 function Resolve-FsPath([string]$Path) {
@@ -55,21 +56,249 @@ function Resolve-FsPath([string]$Path) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
-. (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'lib') 'common.ps1')
+function ConvertTo-SafeDouble($Value) {
+    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    $d = 0.0
+    if ($Value -is [double] -or $Value -is [float] -or $Value -is [decimal] -or $Value -is [int] -or $Value -is [long]) {
+        $d = [double]$Value
+    } else {
+        $s = ([string]$Value).Trim()
+        if (-not $s) { return $null }
+        if (-not [double]::TryParse($s, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d)) {
+            return $null
+        }
+    }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $null }
+    return $d
+}
 
-Write-Output '========================================================================'
-Write-Output 'MODE: AUDIT-ONLY (READ-ONLY BY CONSTRUCTION - NO SYSTEM CHANGES ALLOWED)'
-Write-Output 'No restore points, backups, service/registry edits, uninstalls,'
-Write-Output 'cache deletions, driver installs, repairs, or reboots will be performed.'
-Write-Output '========================================================================'
+function ConvertTo-SafeTemp($Value) {
+    $d = ConvertTo-SafeDouble $Value
+    if ($null -eq $d) { return $null }
+    if ($d -le 0 -or $d -gt 125) { return $null }
+    return $d
+}
 
+function Format-CliArg([string]$Value) {
+    if ($null -eq $Value) { return '""' }
+    if ($Value -eq '') { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function ConvertFrom-NoisyJson([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) {
+        throw 'Empty JSON content.'
+    }
+    $text = $Raw
+    if ($text[0] -eq [char]0xFEFF) {
+        $text = $text.Substring(1)
+    }
+    try {
+        return ($text | ConvertFrom-Json)
+    } catch {
+        $first = $text.IndexOf('{')
+        $last = $text.LastIndexOf('}')
+        if ($first -ge 0 -and $last -gt $first) {
+            $slice = $text.Substring($first, ($last - $first + 1))
+            return ($slice | ConvertFrom-Json)
+        }
+        throw
+    }
+}
+
+function Set-CheckFailed([string]$StepName, [string]$Started, [string]$ErrMsg) {
+    $script:steps[$StepName] = 'failed'
+    $script:stepDetails[$StepName] = [PSCustomObject]@{
+        status      = 'failed'
+        started_at  = $Started
+        finished_at = (Get-Date).ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+        error       = $ErrMsg
+    }
+    [void]$script:failedChecks.Add([PSCustomObject]@{ check = $StepName; error = $ErrMsg })
+    Write-Host "[CHECK-FAIL] $StepName : $ErrMsg"
+}
+
+function Invoke-ReadOnlyCheck([string]$StepName, [string]$ScriptFile, [hashtable]$ArgsMap = @{}, [int]$TimeoutSeconds = 0) {
+    $baseDir = if ($script:ChildDir) { $script:ChildDir } else { $PSScriptRoot }
+    $fullPath = Join-Path $baseDir $ScriptFile
+    $started = (Get-Date).ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+    if (-not (Test-Path -LiteralPath $fullPath)) {
+        Set-CheckFailed -StepName $StepName -Started $started -ErrMsg "Script not found: $fullPath"
+        return $null
+    }
+    if ($TimeoutSeconds -le 0) {
+        $TimeoutSeconds = if ($script:StepTimeoutSeconds -gt 0) { [int]$script:StepTimeoutSeconds } else { 900 }
+    }
+    $argParts = New-Object System.Collections.Generic.List[string]
+    [void]$argParts.Add('-NoProfile')
+    [void]$argParts.Add('-ExecutionPolicy')
+    [void]$argParts.Add('Bypass')
+    [void]$argParts.Add('-File')
+    [void]$argParts.Add((Format-CliArg $fullPath))
+    foreach ($k in $ArgsMap.Keys) {
+        $val = $ArgsMap[$k]
+        if ($null -eq $val) { continue }
+        if ($val -is [switch] -or $val -is [bool]) {
+            if ([bool]$val) { [void]$argParts.Add("-$k") }
+        } elseif ($val -is [array]) {
+            foreach ($item in $val) {
+                [void]$argParts.Add("-$k")
+                [void]$argParts.Add((Format-CliArg ([string]$item)))
+            }
+        } else {
+            [void]$argParts.Add("-$k")
+            [void]$argParts.Add((Format-CliArg ([string]$val)))
+        }
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = ($argParts -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = $null
+    try {
+        Write-Host "[CHECK-RUN]  $StepName ($ScriptFile)"
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        if (-not $proc.Start()) {
+            Set-CheckFailed -StepName $StepName -Started $started -ErrMsg "Failed to start child process for $ScriptFile"
+            return $null
+        }
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
+        if (-not $exited) {
+            try {
+                & taskkill /T /F /PID $proc.Id 2>$null | Out-Null
+            } catch {}
+            try {
+                if (-not $proc.HasExited) { $proc.Kill() }
+            } catch {}
+            Set-CheckFailed -StepName $StepName -Started $started -ErrMsg "Timed out after ${TimeoutSeconds}s"
+            return $null
+        }
+        # Ensure async streams finish flushing after process exit
+        try { [void]$stdoutTask.Wait(5000) } catch {}
+        try { [void]$stderrTask.Wait(5000) } catch {}
+        $stdout = if ($stdoutTask.IsCompleted -and -not $stdoutTask.IsFaulted) { $stdoutTask.Result } else { '' }
+        $stderr = if ($stderrTask.IsCompleted -and -not $stderrTask.IsFaulted) { $stderrTask.Result } else { '' }
+        $exitCode = [int]$proc.ExitCode
+        $combined = if ($stderr -and $stderr.Trim()) { ($stdout + "`n" + $stderr).Trim() } else { $stdout }
+        if ($exitCode -ne 0) {
+            $lines = @($combined -split "`r?`n" | Where-Object { $_ -and $_.Trim() })
+            $tail = (($lines | Select-Object -Last 3) -join ' | ').Trim()
+            $errMsg = "Exited with code $exitCode" + $(if ($tail) { ": $tail" } else { '' })
+            Set-CheckFailed -StepName $StepName -Started $started -ErrMsg $errMsg
+            return $combined
+        }
+        $script:steps[$StepName] = 'done'
+        $script:stepDetails[$StepName] = [PSCustomObject]@{
+            status      = 'done'
+            started_at  = $started
+            finished_at = (Get-Date).ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+            error       = $null
+        }
+        Write-Host "[CHECK-OK]   $StepName"
+        return $combined
+    } catch {
+        Set-CheckFailed -StepName $StepName -Started $started -ErrMsg $_.Exception.Message
+        return $null
+    } finally {
+        if ($proc) {
+            try { $proc.Dispose() } catch {}
+        }
+    }
+}
+
+function Invoke-JsonAuditCheck([string]$StepName, [string]$ScriptFile, [string]$TempPrefix, [hashtable]$ExtraArgs = @{}, [int]$TimeoutSeconds = 0) {
+    $guid = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $rid = if ($script:runId) { $script:runId } else { (Get-Date).ToString('yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture) }
+    $tmpBase = Join-Path ([IO.Path]::GetTempPath()) "${TempPrefix}_${rid}_${guid}"
+    $tmpJson = "${tmpBase}.json"
+    $argsMap = @{}
+    foreach ($k in $ExtraArgs.Keys) { $argsMap[$k] = $ExtraArgs[$k] }
+    $argsMap['JsonOut'] = $tmpJson
+    $started = (Get-Date).ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+    try {
+        $null = Invoke-ReadOnlyCheck -StepName $StepName -ScriptFile $ScriptFile -ArgsMap $argsMap -TimeoutSeconds $TimeoutSeconds
+        $stepOk = ($script:steps[$StepName] -eq 'done')
+        if (Test-Path -LiteralPath $tmpJson) {
+            $raw = [IO.File]::ReadAllText($tmpJson, [Text.Encoding]::UTF8)
+            if ([string]::IsNullOrWhiteSpace($raw)) {
+                if ($stepOk) {
+                    Set-CheckFailed -StepName $StepName -Started $started -ErrMsg "Child script wrote an empty JSON file: $ScriptFile"
+                }
+                return $null
+            }
+            try {
+                return (ConvertFrom-NoisyJson $raw)
+            } catch {
+                if ($stepOk) {
+                    Set-CheckFailed -StepName $StepName -Started $started -ErrMsg "Invalid JSON from ${ScriptFile}: $($_.Exception.Message)"
+                } else {
+                    Write-Host "[CHECK-WARN] $StepName produced invalid JSON: $($_.Exception.Message)"
+                }
+                return $null
+            }
+        }
+        if ($stepOk) {
+            Set-CheckFailed -StepName $StepName -Started $started -ErrMsg "Child script exited 0 but did not write expected JSON file: $ScriptFile"
+        }
+        return $null
+    } finally {
+        Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter "${TempPrefix}_${rid}_${guid}*" -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# 2. Central execution guard: blocks all mutating/backup scripts in this process tree
+$prevAuditEnv = $env:WINSPECT_AUDIT_ONLY
 try {
-    $runId = "audit_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+    $env:WINSPECT_AUDIT_ONLY = '1'
+    . (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'lib') 'common.ps1')
+
+    Write-Output '========================================================================'
+    Write-Output 'MODE: AUDIT-ONLY (READ-ONLY BY CONSTRUCTION - NO SYSTEM CHANGES ALLOWED)'
+    Write-Output 'No restore points, backups, service/registry edits, uninstalls,'
+    Write-Output 'cache deletions, driver installs, repairs, or reboots will be performed.'
+    Write-Output '========================================================================'
+
+    $baseRunId = "audit_$((Get-Date).ToString('yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture))"
     $safeTarget = ($env:COMPUTERNAME -replace '[^a-zA-Z0-9._-]', '_')
-    if (-not (Test-Path -LiteralPath $RunsDir)) {
+    try {
+        if (-not (Test-Path -LiteralPath $RunsDir)) {
+            New-Item -Path $RunsDir -ItemType Directory -Force -ErrorAction Stop | Out-Null
+        }
+        $probe = Join-Path $RunsDir ".write_probe_$([guid]::NewGuid().ToString('N').Substring(0,6))"
+        [IO.File]::WriteAllText($probe, '')
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+    } catch {
+        $fallbackRuns = Join-Path ([IO.Path]::GetTempPath()) 'winspect-runs'
+        Write-Output "[WARN] RunsDir '$RunsDir' is not writable ($($_.Exception.Message)); falling back to '$fallbackRuns'."
+        $RunsDir = $fallbackRuns
         New-Item -Path $RunsDir -ItemType Directory -Force | Out-Null
     }
+
+    $runId = $baseRunId
     $manifestPath = Join-Path $RunsDir "${safeTarget}_${runId}.json"
+    $payloadPath  = Join-Path $RunsDir "${safeTarget}_${runId}_payload.json"
+    $suffix = 2
+    while ((Test-Path -LiteralPath $manifestPath) -or (Test-Path -LiteralPath $payloadPath)) {
+        $runId = "${baseRunId}_${suffix}"
+        $manifestPath = Join-Path $RunsDir "${safeTarget}_${runId}.json"
+        $payloadPath  = Join-Path $RunsDir "${safeTarget}_${runId}_payload.json"
+        $suffix++
+    }
+    $script:runId = $runId
 
     $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
     $cs = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
@@ -104,65 +333,13 @@ try {
     $stepDetails = [ordered]@{}
     $failedChecks = New-Object System.Collections.Generic.List[object]
 
-    function Set-CheckFailed([string]$StepName, [string]$Started, [string]$ErrMsg) {
-        $steps[$StepName] = 'failed'
-        $stepDetails[$StepName] = [PSCustomObject]@{ status = 'failed'; started_at = $Started; finished_at = (Get-Date).ToString('o'); error = $ErrMsg }
-        [void]$failedChecks.Add([PSCustomObject]@{ check = $StepName; error = $ErrMsg })
-        Write-Output "[CHECK-FAIL] $StepName : $ErrMsg"
-    }
-
-    function Invoke-ReadOnlyCheck([string]$StepName, [string]$ScriptFile, [hashtable]$ArgsMap = @{}) {
-        $fullPath = Join-Path $PSScriptRoot $ScriptFile
-        $started = (Get-Date).ToString('o')
-        if (-not (Test-Path -LiteralPath $fullPath)) {
-            Set-CheckFailed -StepName $StepName -Started $started -ErrMsg "Script not found: $fullPath"
-            return $null
-        }
-        try {
-            Write-Output "[CHECK-RUN]  $StepName ($ScriptFile)"
-            $global:LASTEXITCODE = 0
-            $out = & $fullPath @ArgsMap 2>&1
-            $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-            if ($exitCode -ne 0) {
-                $tail = (($out | Select-Object -Last 3) -join ' | ').Trim()
-                $errMsg = "Exited with code $exitCode" + $(if ($tail) { ": $tail" } else { '' })
-                Set-CheckFailed -StepName $StepName -Started $started -ErrMsg $errMsg
-                return ($out | Out-String)
-            }
-            $steps[$StepName] = 'done'
-            $stepDetails[$StepName] = [PSCustomObject]@{ status = 'done'; started_at = $started; finished_at = (Get-Date).ToString('o'); error = $null }
-            Write-Output "[CHECK-OK]   $StepName"
-            return ($out | Out-String)
-        } catch {
-            Set-CheckFailed -StepName $StepName -Started $started -ErrMsg $_.Exception.Message
-            return $null
-        }
-    }
-
-    function Invoke-JsonAuditCheck([string]$StepName, [string]$ScriptFile, [string]$TempPrefix, [hashtable]$ExtraArgs = @{}) {
-        $tmpJson = Join-Path ([IO.Path]::GetTempPath()) "${TempPrefix}_${runId}.json"
-        $argsMap = @{}
-        foreach ($k in $ExtraArgs.Keys) { $argsMap[$k] = $ExtraArgs[$k] }
-        $argsMap['JsonOut'] = $tmpJson
-        try {
-            $null = Invoke-ReadOnlyCheck -StepName $StepName -ScriptFile $ScriptFile -ArgsMap $argsMap
-            if (Test-Path -LiteralPath $tmpJson) {
-                $raw = [IO.File]::ReadAllText($tmpJson, [Text.Encoding]::UTF8)
-                if ($raw -and $raw.Trim().Length -gt 0) {
-                    return ($raw | ConvertFrom-Json)
-                }
-            }
-            return $null
-        } finally {
-            if (Test-Path -LiteralPath $tmpJson) {
-                Remove-Item -LiteralPath $tmpJson -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
+    $script:steps = $steps
+    $script:stepDetails = $stepDetails
+    $script:failedChecks = $failedChecks
 
     $null = Invoke-ReadOnlyCheck -StepName 'audit_system' -ScriptFile 'audit-system.ps1'
     $null = Invoke-ReadOnlyCheck -StepName 'audit_extended' -ScriptFile 'audit-extended.ps1'
-    $hmObj      = Invoke-JsonAuditCheck -StepName 'audit_health_metrics' -ScriptFile 'audit-health-metrics.ps1' -TempPrefix 'winspect_hm' -ExtraArgs @{ CpuSampleSeconds = $CpuSampleSeconds; DaysBack = $DaysBack }
+    $hmObj      = Invoke-JsonAuditCheck -StepName 'audit_health_metrics' -ScriptFile 'audit-health-metrics.ps1' -TempPrefix 'winspect_hm' -ExtraArgs @{ CpuSampleSeconds = $CpuSampleSeconds; DaysBack = $DaysBack } -TimeoutSeconds ($StepTimeoutSeconds + $CpuSampleSeconds)
     $netDiagObj = Invoke-JsonAuditCheck -StepName 'audit_network_diag'   -ScriptFile 'audit-network-diag.ps1'   -TempPrefix 'winspect_netdiag'
     $storageObj = Invoke-JsonAuditCheck -StepName 'audit_storage'        -ScriptFile 'audit-storage.ps1'        -TempPrefix 'winspect_storage' -ExtraArgs @{ DaysBack = $DaysBack }
 
@@ -207,7 +384,12 @@ try {
     $score = 100
 
     # Storage & physical disk findings
-    $physDisks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
+    $physDisks = @()
+    try {
+        $physDisks = @(Get-PhysicalDisk -ErrorAction Stop)
+    } catch {
+        [void]$unavailableMetrics.Add('Physical disk health (Get-PhysicalDisk unavailable)')
+    }
     $hasHdd = [bool]($physDisks | Where-Object { $_.MediaType -eq 'HDD' })
     foreach ($pd in $physDisks) {
         if ($pd.HealthStatus -and $pd.HealthStatus -ne 'Healthy') {
@@ -300,7 +482,7 @@ try {
     try {
         $ntfsErr = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Ntfs','Microsoft-Windows-Ntfs'; Id = 55; StartTime = (Get-Date).AddDays(-7) } -ErrorAction Stop)
     } catch {
-        if ($_.Exception.Message -notmatch 'No events were found|Nie znaleziono') {
+        if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound' -and $_.Exception.Message -notmatch 'No events were found|Nie znaleziono') {
             $ntfsCheckFailed = $true
             [void]$unavailableMetrics.Add('NTFS Event ID 55 log query (access denied or Event Log unavailable)')
         }
@@ -314,40 +496,45 @@ try {
 
     # Deep health metric findings + unavailable metrics tracking
     if ($hmObj) {
-        if ($null -ne $hmObj.memory.commit_pct -and $hmObj.memory.commit_pct -ge 85) {
+        $commitPctVal = if ($hmObj.memory) { ConvertTo-SafeDouble $hmObj.memory.commit_pct } else { $null }
+        if ($null -ne $commitPctVal -and $commitPctVal -ge 85) {
             $score -= 10
-            Add-Deduction 'Memory' 10 'high' "High memory commit pressure ($($hmObj.memory.commit_pct)%)" 'current'
-            Add-Finding 'Memory' 'high' 'High memory commit pressure' "Committed $($hmObj.memory.committed_mb) / $($hmObj.memory.commit_limit_mb) MB ($($hmObj.memory.commit_pct)%)" 'Close heavy background apps or consider upgrading RAM.' 'current'
-            [void]$bottlenecks.Add("Memory commit utilization is $($hmObj.memory.commit_pct)%.")
+            Add-Deduction 'Memory' 10 'high' "High memory commit pressure ($commitPctVal%)" 'current'
+            Add-Finding 'Memory' 'high' 'High memory commit pressure' "Committed $($hmObj.memory.committed_mb) / $($hmObj.memory.commit_limit_mb) MB ($commitPctVal%)" 'Close heavy background apps or consider upgrading RAM.' 'current'
+            [void]$bottlenecks.Add("Memory commit utilization is $commitPctVal%.")
         }
-        if ($hmObj.reliability.application_crashes -ge 10) {
+        $appCrashesVal = if ($hmObj.reliability) { ConvertTo-SafeDouble $hmObj.reliability.application_crashes } else { $null }
+        if ($null -ne $appCrashesVal -and $appCrashesVal -ge 10) {
             $score -= 5
-            Add-Deduction 'Reliability' 5 'medium' "$($hmObj.reliability.application_crashes) historical app crashes in last $($hmObj.reliability.days_back) days" 'historical'
-            Add-Finding 'Reliability' 'medium' 'Frequent application crashes (historical baseline)' "$($hmObj.reliability.application_crashes) crashes in last $($hmObj.reliability.days_back) days" 'Inspect the Crash Breakdown table in Performance & Graphs for recurring executables.' 'historical'
+            Add-Deduction 'Reliability' 5 'medium' "$([int]$appCrashesVal) historical app crashes in last $($hmObj.reliability.days_back) days" 'historical'
+            Add-Finding 'Reliability' 'medium' 'Frequent application crashes (historical baseline)' "$([int]$appCrashesVal) crashes in last $($hmObj.reliability.days_back) days" 'Inspect the Crash Breakdown table in Performance & Graphs for recurring executables.' 'historical'
         }
-        if ($hmObj.reliability.windows_crashes -gt 0) {
+        $winCrashesVal = if ($hmObj.reliability) { ConvertTo-SafeDouble $hmObj.reliability.windows_crashes } else { $null }
+        if ($null -ne $winCrashesVal -and $winCrashesVal -gt 0) {
             $score -= 8
-            Add-Deduction 'Reliability' 8 'high' "$($hmObj.reliability.windows_crashes) Windows crash event(s) in last $($hmObj.reliability.days_back) days" 'historical'
-            Add-Finding 'Reliability' 'high' 'Recent Windows crash / bugcheck (historical baseline)' "$($hmObj.reliability.windows_crashes) bugcheck event(s) in last $($hmObj.reliability.days_back) days" 'Review crash dump / WER events for faulty drivers or hardware.' 'historical'
-            [void]$warnings.Add("$($hmObj.reliability.windows_crashes) Windows crash event(s) in last $($hmObj.reliability.days_back) days.")
+            Add-Deduction 'Reliability' 8 'high' "$([int]$winCrashesVal) Windows crash event(s) in last $($hmObj.reliability.days_back) days" 'historical'
+            Add-Finding 'Reliability' 'high' 'Recent Windows crash / bugcheck (historical baseline)' "$([int]$winCrashesVal) bugcheck event(s) in last $($hmObj.reliability.days_back) days" 'Review crash dump / WER events for faulty drivers or hardware.' 'historical'
+            [void]$warnings.Add("$([int]$winCrashesVal) Windows crash event(s) in last $($hmObj.reliability.days_back) days.")
         }
-        if ($hmObj.battery.present) {
+        if ($hmObj.battery -and $hmObj.battery.present) {
             if ($null -eq $hmObj.battery.design_capacity_mwh) { [void]$unavailableMetrics.Add('Battery Design Capacity / Wear % (not exposed by WMI firmware)') }
             if ($null -eq $hmObj.battery.cycle_count)         { [void]$unavailableMetrics.Add('Battery Cycle Count (not exposed by WMI firmware)') }
         }
-        if ($hmObj.boot -and $hmObj.boot.events_found -eq 0) {
+        if ($hmObj.boot -and (ConvertTo-SafeDouble $hmObj.boot.events_found) -eq 0) {
             [void]$unavailableMetrics.Add('Boot Time History (Diagnostics-Performance Event ID 100 unavailable or requires elevation)')
         }
+        $safeCpuTemp = if ($hmObj.thermals) { ConvertTo-SafeTemp $hmObj.thermals.cpu_temp_c } else { $null }
+        $safeGpuTemp = if ($hmObj.thermals) { ConvertTo-SafeTemp $hmObj.thermals.gpu_temp_c } else { $null }
         if ($hmObj.thermals) {
-            if ($null -eq $hmObj.thermals.cpu_temp_c) { [void]$unavailableMetrics.Add('CPU Temperature (no ACPI/LibreHardwareMonitor sensor exposed)') }
-            if ($null -eq $hmObj.thermals.gpu_temp_c) { [void]$unavailableMetrics.Add('GPU Temperature (nvidia-smi or LibreHardwareMonitor not available)') }
-            if ($null -ne $hmObj.thermals.cpu_temp_c -and [double]$hmObj.thermals.cpu_temp_c -ge 90) {
-                Add-Finding 'Thermals' 'medium' 'High CPU temperature' "Measured $($hmObj.thermals.cpu_temp_c) C via $($hmObj.thermals.cpu_source)" 'Check cooling fans, dust buildup, and background CPU load.' 'current'
-                [void]$warnings.Add("High CPU temperature detected: $($hmObj.thermals.cpu_temp_c) C.")
+            if ($null -eq $safeCpuTemp) { [void]$unavailableMetrics.Add('CPU Temperature (no ACPI/LibreHardwareMonitor sensor exposed)') }
+            if ($null -eq $safeGpuTemp) { [void]$unavailableMetrics.Add('GPU Temperature (nvidia-smi or LibreHardwareMonitor not available)') }
+            if ($null -ne $safeCpuTemp -and $safeCpuTemp -ge 90) {
+                Add-Finding 'Thermals' 'medium' 'High CPU temperature' "Measured $safeCpuTemp C via $($hmObj.thermals.cpu_source)" 'Check cooling fans, dust buildup, and background CPU load.' 'current'
+                [void]$warnings.Add("High CPU temperature detected: $safeCpuTemp C.")
             }
-            if ($null -ne $hmObj.thermals.gpu_temp_c -and [double]$hmObj.thermals.gpu_temp_c -ge 85) {
-                Add-Finding 'Thermals' 'medium' 'High GPU temperature' "Measured $($hmObj.thermals.gpu_temp_c) C on $($hmObj.thermals.gpu_name) via $($hmObj.thermals.gpu_source)" 'Check GPU airflow, fan curve, and active 3D workloads.' 'current'
-                [void]$warnings.Add("High GPU temperature detected: $($hmObj.thermals.gpu_temp_c) C.")
+            if ($null -ne $safeGpuTemp -and $safeGpuTemp -ge 85) {
+                Add-Finding 'Thermals' 'medium' 'High GPU temperature' "Measured $safeGpuTemp C on $($hmObj.thermals.gpu_name) via $($hmObj.thermals.gpu_source)" 'Check GPU airflow, fan curve, and active 3D workloads.' 'current'
+                [void]$warnings.Add("High GPU temperature detected: $safeGpuTemp C.")
             }
         }
     }
@@ -357,10 +544,12 @@ try {
     function Add-Coverage([string]$Name, [string]$State, [string]$Detail) {
         [void]$coverage.Add([PSCustomObject]@{ check = $Name; status = $State; detail = $Detail })
     }
+    $covCpuTemp = if ($hmObj -and $hmObj.thermals) { ConvertTo-SafeTemp $hmObj.thermals.cpu_temp_c } else { $null }
+    $covGpuTemp = if ($hmObj -and $hmObj.thermals) { ConvertTo-SafeTemp $hmObj.thermals.gpu_temp_c } else { $null }
     Add-Coverage 'System Inventory' $(if ($steps['audit_system'] -eq 'done') { 'Passed' } else { 'Failed' }) 'Hardware, OS, processes, startup, services, tasks, UWP & Win32 apps'
     Add-Coverage 'Extended Audit' $(if ($steps['audit_extended'] -eq 'done') { 'Passed' } else { 'Failed' }) 'Browser extensions, proxy/DNS/hosts, power plan, Visual FX, RAM slots'
     Add-Coverage 'Memory & CPU Metrics' $(if ($steps['audit_health_metrics'] -ne 'done') { 'Failed' } elseif ($hmObj -and $hmObj.idle_cpu.workload_warning) { 'Warning' } else { 'Passed' }) $(if ($hmObj -and $hmObj.idle_cpu.workload_warning) { $hmObj.idle_cpu.workload_warning } else { "Sampled $($CpuSampleSeconds)s window" })
-    Add-Coverage 'Thermals (CPU & GPU)' $(if (-not $hmObj -or -not $hmObj.thermals -or (-not $hmObj.thermals.available)) { 'Unsupported' } elseif (($null -ne $hmObj.thermals.cpu_temp_c -and [double]$hmObj.thermals.cpu_temp_c -ge 90) -or ($null -ne $hmObj.thermals.gpu_temp_c -and [double]$hmObj.thermals.gpu_temp_c -ge 85)) { 'Warning' } else { 'Passed' }) $(if ($hmObj -and $hmObj.thermals -and $hmObj.thermals.available) { "CPU=$(if($null -ne $hmObj.thermals.cpu_temp_c){"$($hmObj.thermals.cpu_temp_c) C"}else{'N/A'}), GPU=$(if($null -ne $hmObj.thermals.gpu_temp_c){"$($hmObj.thermals.gpu_temp_c) C"}else{'N/A'})" } else { 'No readable temperature sensors exposed' })
+    Add-Coverage 'Thermals (CPU & GPU)' $(if (-not $hmObj -or -not $hmObj.thermals -or (-not $hmObj.thermals.available)) { 'Unsupported' } elseif (($null -ne $covCpuTemp -and $covCpuTemp -ge 90) -or ($null -ne $covGpuTemp -and $covGpuTemp -ge 85)) { 'Warning' } else { 'Passed' }) $(if ($hmObj -and $hmObj.thermals -and $hmObj.thermals.available) { "CPU=$(if($null -ne $covCpuTemp){"$covCpuTemp C"}else{'N/A'}), GPU=$(if($null -ne $covGpuTemp){"$covGpuTemp C"}else{'N/A'})" } else { 'No readable temperature sensors exposed' })
     Add-Coverage 'Boot Time History' $(if (-not $hmObj -or -not $hmObj.boot -or $hmObj.boot.events_found -eq 0) { 'Unsupported' } else { 'Passed' }) $(if ($hmObj -and $hmObj.boot -and $hmObj.boot.events_found -gt 0) { "$($hmObj.boot.events_found) Diagnostics-Performance event(s)" } else { 'Requires elevation or enabled Diagnostics-Performance log' })
     Add-Coverage 'Battery Wear / Cycles' $(if (-not $hmObj -or -not $hmObj.battery.present) { 'Skipped' } elseif ($null -eq $hmObj.battery.design_capacity_mwh -or $null -eq $hmObj.battery.cycle_count) { 'Unsupported' } else { 'Passed' }) $(if ($hmObj -and $hmObj.battery.present) { 'Partial WMI exposure on this hardware' } else { 'No battery present' })
     Add-Coverage 'NTFS / PnP Device Errors' $(if ($ntfsCheckFailed) { 'Unsupported' } elseif ($ntfsErr.Count -gt 0 -or $pnpErr.Count -gt 0) { 'Warning' } else { 'Passed' }) $(if ($ntfsCheckFailed) { "NTFS log unavailable, Errored PnP=$($pnpErr.Count)" } else { "NTFS 55=$($ntfsErr.Count), Errored PnP=$($pnpErr.Count)" })
@@ -382,7 +571,7 @@ try {
     }
 
     $score = [math]::Max(0, [math]::Min(100, $score))
-    $now = (Get-Date).ToString('o')
+    $now = (Get-Date).ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
     $manifestStatus = if ($failedChecks.Count -gt 0) { 'completed_with_warnings' } else { 'audit_completed' }
 
     # Write separate audit-only manifest (atomic)
@@ -416,11 +605,14 @@ try {
         notes        = @('READ-ONLY AUDIT: No remediation, backups, uninstalls, driver installs, cache deletions, or filesystem repairs were performed.')
     }
 
-    Write-AtomicJson -Path $manifestPath -InputObject $manifest -Depth 6 | Out-Null
-    Write-Output "AUDIT_MANIFEST: $manifestPath"
+    try {
+        Write-AtomicJson -Path $manifestPath -InputObject $manifest -Depth 6 | Out-Null
+        Write-Output "AUDIT_MANIFEST: $manifestPath"
+    } catch {
+        Write-Output "[WARN] Failed to write audit manifest: $($_.Exception.Message)"
+    }
 
     # Save audit payload JSON alongside manifest so HTML reports can be regenerated instantly
-    $payloadPath = Join-Path $RunsDir "${safeTarget}_${runId}_payload.json"
     $payload = [ordered]@{
         hostname          = $env:COMPUTERNAME
         os_version        = $osCaption
@@ -454,7 +646,11 @@ try {
         manifest_path     = $manifestPath
         no_remediation    = $true
     }
-    Write-AtomicJson -Path $payloadPath -InputObject $payload -Depth 7 | Out-Null
+    try {
+        Write-AtomicJson -Path $payloadPath -InputObject $payload -Depth 10 | Out-Null
+    } catch {
+        Write-Output "[WARN] Failed to write audit payload: $($_.Exception.Message)"
+    }
 
     $historyScript = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'report') 'manage-history.ps1'
     $historyPath = Join-Path $RunsDir "history_${safeTarget}.json"
@@ -472,8 +668,13 @@ try {
     if ($uuidVal) { $genArgs['MachineUuid'] = $uuidVal }
     if (Test-Path -LiteralPath $historyPath) { $genArgs['HistoryPath'] = $historyPath }
     if ($OutPath) { $genArgs['OutPath'] = $OutPath }
-    $genOut = & (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'report') 'generate-report.ps1') @genArgs
-    Write-Output $genOut
+    $genOut = @()
+    try {
+        $genOut = & (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'report') 'generate-report.ps1') @genArgs
+        Write-Output $genOut
+    } catch {
+        Write-Output "[WARN] Failed to generate HTML report: $($_.Exception.Message)"
+    }
     $reportLine = @($genOut | Where-Object { $_ -match '^REPORT_GENERATED:' }) | Select-Object -First 1
     if ($reportLine -and (Test-Path -LiteralPath $historyScript)) {
         $generatedReportPath = ($reportLine -replace '^REPORT_GENERATED:\s*', '').Trim()
@@ -487,5 +688,9 @@ try {
 
     Write-Output ("=== AUDIT_ONLY_DONE | Score={0}/100 | Findings={1} | FailedChecks={2} | No changes made ===" -f $score, $findings.Count, $failedChecks.Count)
 } finally {
-    $env:WINSPECT_AUDIT_ONLY = $prevAuditEnv
+    if ($null -eq $prevAuditEnv) {
+        Remove-Item Env:\WINSPECT_AUDIT_ONLY -ErrorAction SilentlyContinue
+    } else {
+        $env:WINSPECT_AUDIT_ONLY = $prevAuditEnv
+    }
 }

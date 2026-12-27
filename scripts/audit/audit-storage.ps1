@@ -29,45 +29,75 @@ $note = 'SMART and vendor-specific health indicators are best-effort signals, no
 
 # --- 1. Physical Disks & SMART / Reliability Counters ---
 $disksList = New-Object System.Collections.Generic.List[object]
-$physDisks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
-foreach ($pd in $physDisks) {
-    $rel = $null
-    $relErr = $null
-    try {
-        $rel = $pd | Get-StorageReliabilityCounter -ErrorAction Stop
-    } catch {
-        $relErr = 'Unsupported / requires elevation'
+$hasRelCmd = [bool](Get-Command Get-StorageReliabilityCounter -ErrorAction SilentlyContinue)
+if (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue) {
+    $physDisks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
+    foreach ($pd in $physDisks) {
+        $rel = $null
+        $relErr = $null
+        if ($hasRelCmd) {
+            try {
+                $rel = $pd | Get-StorageReliabilityCounter -ErrorAction Stop
+            } catch {
+                $relErr = 'Unsupported / requires elevation'
+            }
+        } else {
+            $relErr = 'Unsupported (cmdlet unavailable)'
+        }
+
+        $wear = if ($rel -and $null -ne $rel.Wear) { [int]$rel.Wear } else { $null }
+        $ssdLife = if ($null -ne $wear -and $pd.MediaType -eq 'SSD') {
+            $rem = [math]::Max(0, 100 - $wear)
+            "$rem% remaining (wear $wear%)"
+        } elseif ($pd.MediaType -eq 'SSD') {
+            'Unsupported (not exposed by hardware)'
+        } else {
+            'N/A (non-SSD)'
+        }
+
+        $tempC = if ($rel -and $null -ne $rel.Temperature -and $rel.Temperature -gt 0) { [int]$rel.Temperature } else { $null }
+        $poh   = if ($rel -and $null -ne $rel.PowerOnHours -and $rel.PowerOnHours -gt 0) { [int64]$rel.PowerOnHours } else { $null }
+        $sizeGb = if ($null -ne $pd.Size) { [math]::Round([double]$pd.Size / 1GB, 1) } else { 0 }
+
+        [void]$disksList.Add([PSCustomObject]@{
+            friendly_name     = [string]$pd.FriendlyName
+            media_type        = [string]$pd.MediaType
+            bus_type          = [string]$pd.BusType
+            size_gb           = $sizeGb
+            health_status     = [string]$pd.HealthStatus
+            operational       = [string]$pd.OperationalStatus
+            temperature_c     = if ($null -ne $tempC) { "$tempC C" } else { 'Unsupported' }
+            power_on_hours    = if ($null -ne $poh) { "$poh h" } else { 'Unsupported' }
+            read_errors_total = if ($rel -and $null -ne $rel.ReadErrorsTotal) { [string]$rel.ReadErrorsTotal } else { 'Unsupported' }
+            read_errors_uncor = if ($rel -and $null -ne $rel.ReadErrorsUncorrected) { [string]$rel.ReadErrorsUncorrected } else { 'Unsupported' }
+            write_errors      = if ($rel -and $null -ne $rel.WriteErrorsTotal) { [string]$rel.WriteErrorsTotal } else { 'Unsupported' }
+            ssd_life          = $ssdLife
+            wear_pct          = $wear
+            smart_note        = if ($relErr) { $relErr } else { 'OK (best-effort only)' }
+        })
     }
-
-    $wear = if ($rel -and $null -ne $rel.Wear) { [int]$rel.Wear } else { $null }
-    $ssdLife = if ($null -ne $wear -and $pd.MediaType -eq 'SSD') {
-        $rem = [math]::Max(0, 100 - $wear)
-        "$rem% remaining (wear $wear%)"
-    } elseif ($pd.MediaType -eq 'SSD') {
-        'Unsupported (not exposed by hardware)'
-    } else {
-        'N/A (non-SSD)'
+} else {
+    # Fallback for older Windows (e.g., Windows 7) lacking Storage module
+    $wmiDisks = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue)
+    foreach ($wd in $wmiDisks) {
+        $sizeGb = if ($null -ne $wd.Size) { [math]::Round([double]$wd.Size / 1GB, 1) } else { 0 }
+        [void]$disksList.Add([PSCustomObject]@{
+            friendly_name     = [string]$wd.Model
+            media_type        = [string]$wd.MediaType
+            bus_type          = [string]$wd.InterfaceType
+            size_gb           = $sizeGb
+            health_status     = [string]$wd.Status
+            operational       = [string]$wd.Status
+            temperature_c     = 'Unsupported'
+            power_on_hours    = 'Unsupported'
+            read_errors_total = 'Unsupported'
+            read_errors_uncor = 'Unsupported'
+            write_errors      = 'Unsupported'
+            ssd_life          = 'Unsupported (Get-PhysicalDisk unavailable)'
+            wear_pct          = $null
+            smart_note        = 'Fallback WMI Win32_DiskDrive (no SMART counters)'
+        })
     }
-
-    $tempC = if ($rel -and $null -ne $rel.Temperature -and $rel.Temperature -gt 0) { [int]$rel.Temperature } else { $null }
-    $poh   = if ($rel -and $null -ne $rel.PowerOnHours -and $rel.PowerOnHours -gt 0) { [int]$rel.PowerOnHours } else { $null }
-
-    [void]$disksList.Add([PSCustomObject]@{
-        friendly_name     = [string]$pd.FriendlyName
-        media_type        = [string]$pd.MediaType
-        bus_type          = [string]$pd.BusType
-        size_gb           = [math]::Round([double]$pd.Size / 1GB, 1)
-        health_status     = [string]$pd.HealthStatus
-        operational       = [string]$pd.OperationalStatus
-        temperature_c     = if ($null -ne $tempC) { "$tempC C" } else { 'Unsupported' }
-        power_on_hours    = if ($null -ne $poh) { "$poh h" } else { 'Unsupported' }
-        read_errors_total = if ($rel -and $null -ne $rel.ReadErrorsTotal) { [string]$rel.ReadErrorsTotal } else { 'Unsupported' }
-        read_errors_uncor = if ($rel -and $null -ne $rel.ReadErrorsUncorrected) { [string]$rel.ReadErrorsUncorrected } else { 'Unsupported' }
-        write_errors      = if ($rel -and $null -ne $rel.WriteErrorsTotal) { [string]$rel.WriteErrorsTotal } else { 'Unsupported' }
-        ssd_life          = $ssdLife
-        wear_pct          = $wear
-        smart_note        = if ($relErr) { $relErr } else { 'OK (best-effort only)' }
-    })
 }
 
 # --- 2. Disk Response Times & Read/Write Throughput (locale-independent) ---
@@ -82,8 +112,8 @@ for ($s = 0; $s -lt 3; $s++) {
             write_ms    = [math]::Round([double]$r.AvgDisksecPerWrite * 1000, 2)
             read_mb_s   = [math]::Round([double]$r.DiskReadBytesPersec / 1MB, 2)
             write_mb_s  = [math]::Round([double]$r.DiskWriteBytesPersec / 1MB, 2)
-            disk_pct    = [int]$r.PercentDiskTime
-            queue_len   = [int]$r.CurrentDiskQueueLength
+            disk_pct    = if ($null -ne $r.PercentDiskTime) { [double]$r.PercentDiskTime } else { 0 }
+            queue_len   = if ($null -ne $r.CurrentDiskQueueLength) { [int64]$r.CurrentDiskQueueLength } else { 0 }
         })
     }
     if ($s -lt 2) { Start-Sleep -Milliseconds 600 }
@@ -98,27 +128,48 @@ $perfList = @($perfSamples | Group-Object -Property name | ForEach-Object {
         read_mb_s   = [math]::Round(($grp | Measure-Object -Property read_mb_s -Average).Average, 2)
         write_mb_s  = [math]::Round(($grp | Measure-Object -Property write_mb_s -Average).Average, 2)
         avg_pct     = [math]::Round(($grp | Measure-Object -Property disk_pct -Average).Average, 1)
-        max_queue   = [int]($grp | Measure-Object -Property queue_len -Maximum).Maximum
+        max_queue   = [int64]($grp | Measure-Object -Property queue_len -Maximum).Maximum
     }
 })
 
 # --- 3. Partitions & Filesystem Information ---
 $volumesList = New-Object System.Collections.Generic.List[object]
-$vols = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.Size -gt 0 -and ($_.DriveLetter -or $_.DriveType -eq 'Fixed') })
-foreach ($v in $vols) {
-    $szGb = [math]::Round([double]$v.Size / 1GB, 2)
-    $frGb = [math]::Round([double]$v.SizeRemaining / 1GB, 2)
-    $frPct = if ($v.Size -gt 0) { [math]::Round(($v.SizeRemaining / $v.Size) * 100, 1) } else { $null }
-    [void]$volumesList.Add([PSCustomObject]@{
-        drive      = if ($v.DriveLetter) { "$($v.DriveLetter):" } else { '(no letter)' }
-        label      = [string]$v.FileSystemLabel
-        filesystem = [string]$v.FileSystem
-        drive_type = [string]$v.DriveType
-        health     = [string]$v.HealthStatus
-        size_gb    = $szGb
-        free_gb    = $frGb
-        free_pct   = $frPct
-    })
+if (Get-Command Get-Volume -ErrorAction SilentlyContinue) {
+    $vols = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $null -ne $_.Size -and $_.Size -gt 0 -and ($_.DriveLetter -or $_.DriveType -eq 'Fixed') })
+    foreach ($v in $vols) {
+        $szGb = [math]::Round([double]$v.Size / 1GB, 2)
+        $frVal = if ($null -ne $v.SizeRemaining) { [double]$v.SizeRemaining } else { 0 }
+        $frGb = [math]::Round($frVal / 1GB, 2)
+        $frPct = if ([double]$v.Size -gt 0) { [math]::Round(($frVal / [double]$v.Size) * 100, 1) } else { $null }
+        [void]$volumesList.Add([PSCustomObject]@{
+            drive      = if ($v.DriveLetter) { "$($v.DriveLetter):" } else { '(no letter)' }
+            label      = [string]$v.FileSystemLabel
+            filesystem = [string]$v.FileSystem
+            drive_type = [string]$v.DriveType
+            health     = [string]$v.HealthStatus
+            size_gb    = $szGb
+            free_gb    = $frGb
+            free_pct   = $frPct
+        })
+    }
+} else {
+    $ldVols = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | Where-Object { $null -ne $_.Size -and $_.Size -gt 0 })
+    foreach ($v in $ldVols) {
+        $szGb = [math]::Round([double]$v.Size / 1GB, 2)
+        $frVal = if ($null -ne $v.FreeSpace) { [double]$v.FreeSpace } else { 0 }
+        $frGb = [math]::Round($frVal / 1GB, 2)
+        $frPct = if ([double]$v.Size -gt 0) { [math]::Round(($frVal / [double]$v.Size) * 100, 1) } else { $null }
+        [void]$volumesList.Add([PSCustomObject]@{
+            drive      = [string]$v.DeviceID
+            label      = [string]$v.VolumeName
+            filesystem = [string]$v.FileSystem
+            drive_type = 'Fixed'
+            health     = 'Unknown'
+            size_gb    = $szGb
+            free_gb    = $frGb
+            free_pct   = $frPct
+        })
+    }
 }
 
 # --- 4. NTFS & Storage Reliability Events ---
@@ -142,7 +193,7 @@ try {
         $msgOne = (([string]$ev.Message) -replace '\s+', ' ').Trim()
         if ($msgOne.Length -gt 200) { $msgOne = $msgOne.Substring(0, 200) + '...' }
         [void]$eventsList.Add([PSCustomObject]@{
-            time     = ([datetime]$ev.TimeCreated).ToString('yyyy-MM-dd HH:mm')
+            time     = if ($null -ne $ev.TimeCreated) { ([datetime]$ev.TimeCreated).ToString('yyyy-MM-dd HH:mm') } else { '' }
             provider = $prov
             id       = [int]$ev.Id
             level    = [string]$ev.LevelDisplayName
@@ -150,8 +201,9 @@ try {
         })
     }
 } catch {
-    # Get-WinEvent throws "No events were found" when query matches 0 rows
-    if ($_.Exception.Message -notmatch 'No events were found|Nie znaleziono') {
+    # Get-WinEvent emits NoMatchingEventsFound when query matches 0 rows (locale-independent FQID check)
+    $fqid = [string]$_.FullyQualifiedErrorId
+    if ($fqid -notmatch 'NoMatchingEventsFound' -and $_.Exception.Message -notmatch 'No events were found|Nie znaleziono') {
         $eventsError = "Unavailable ($($_.Exception.Message.Trim()))"
     }
 }

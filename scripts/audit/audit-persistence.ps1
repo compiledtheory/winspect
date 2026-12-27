@@ -23,40 +23,95 @@ param(
 $ErrorActionPreference = 'SilentlyContinue'
 
 function Resolve-ExePath([string]$CmdLine) {
-    if (-not $CmdLine) { return '' }
-    $c = [Environment]::ExpandEnvironmentVariables($CmdLine.Trim())
-    if ($c -match '^"([^"]+\.(?:exe|dll|bat|cmd|ps1|vbs|js))"') { return $Matches[1] }
-    if ($c -match '^([^\s]+\.(?:exe|dll|bat|cmd|ps1|vbs|js))') { return $Matches[1] }
+    if ([string]::IsNullOrWhiteSpace($CmdLine)) { return '' }
+    $c = $CmdLine.Trim()
+    if ($c.StartsWith('\??\')) { $c = $c.Substring(4) }
+    $c = [Environment]::ExpandEnvironmentVariables($c)
+    if ($c -match '^"([^"]+\.(?:exe|dll|bat|cmd|ps1|vbs|js|com|scr|msc))"') { return $Matches[1] }
     if ($c -match '^"([^"]+)"') { return $Matches[1] }
+    if ($c -match '^(.+?\.(?:exe|dll|bat|cmd|ps1|vbs|js|com|scr|msc))(?=\s|$)') { return $Matches[1].Trim() }
     return ($c -split '\s+')[0]
 }
 
 function Test-UnusualPath([string]$PathOrCmd) {
-    if (-not $PathOrCmd) { return $false }
-    if ($PathOrCmd -match '\\Temp\\|\\AppData\\Local\\Temp\\|\\Downloads\\|\\Users\\Public\\') { return $true }
-    if ($PathOrCmd -match '(?i)\b(mshta|wscript|cscript|regsvr32|certutil|bitsadmin)\b') { return $true }
-    if ($PathOrCmd -match '(?i)powershell.*-(?:enc|encodedcommand)\b') { return $true }
+    if ([string]::IsNullOrWhiteSpace($PathOrCmd)) { return $false }
+    $norm = [Environment]::ExpandEnvironmentVariables($PathOrCmd) -replace '/', '\'
+    if ($norm -match '(?i)\\(Temp|AppData\\Local\\Temp|Downloads|Users\\Public)(\\|$)') { return $true }
+    if ($norm -match '(?i)\b(mshta|wscript|cscript|regsvr32|certutil|bitsadmin)\b') { return $true }
+    if ($norm -match '(?i)\b(powershell|pwsh)(\.exe)?\b.*\s-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|$)') { return $true }
     return $false
+}
+
+function ConvertFrom-SchtasksCsvRow([string]$Line) {
+    $fields = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Line) { return $fields.ToArray() }
+    $sb = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($inQuotes) {
+            if ($ch -eq '"') {
+                if ($i + 1 -lt $Line.Length -and $Line[$i + 1] -eq '"') {
+                    [void]$sb.Append('"')
+                    $i++
+                } else {
+                    $inQuotes = $false
+                }
+            } else {
+                [void]$sb.Append($ch)
+            }
+        } else {
+            if ($ch -eq '"') {
+                $inQuotes = $true
+            } elseif ($ch -eq ',') {
+                [void]$fields.Add($sb.ToString())
+                $sb.Length = 0
+            } else {
+                [void]$sb.Append($ch)
+            }
+        }
+    }
+    [void]$fields.Add($sb.ToString())
+    return $fields.ToArray()
 }
 
 $sigCache = @{}
 $sigCheckedCount = 0
 
 function Get-SigStatus([string]$ExePath) {
-    if (-not $ExePath) { return 'N/A' }
-    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return 'Missing' }
-    $ext = [IO.Path]::GetExtension($ExePath).ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($ExePath)) { return 'N/A' }
+    if ($ExePath -match '^\\\\') { return 'Skipped (network)' }
+    $resolvedPath = $ExePath
+    if ($resolvedPath -notmatch '[\\/]') {
+        $cmd = Get-Command -Name $resolvedPath -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd -and $cmd.Source) {
+            $resolvedPath = $cmd.Source
+        } elseif ($env:SystemRoot) {
+            $sysCand = Join-Path (Join-Path $env:SystemRoot 'System32') $resolvedPath
+            if (Test-Path -LiteralPath $sysCand -PathType Leaf -ErrorAction SilentlyContinue) {
+                $resolvedPath = $sysCand
+            }
+        }
+    }
+    $exists = $false
+    try {
+        $exists = Test-Path -LiteralPath $resolvedPath -PathType Leaf -ErrorAction Stop
+    } catch {
+        return 'Error'
+    }
+    if (-not $exists) { return 'Missing' }
+    $ext = [IO.Path]::GetExtension($resolvedPath).ToLowerInvariant()
     if ($ext -notin @('.exe', '.dll', '.ps1', '.sys')) { return 'Script/Other' }
-    if ($sigCache.ContainsKey($ExePath)) { return $sigCache[$ExePath] }
+    if ($sigCache.ContainsKey($resolvedPath)) { return $sigCache[$resolvedPath] }
     if ($script:sigCheckedCount -ge $MaxSignatureChecks) { return 'Skipped (cap)' }
     $script:sigCheckedCount++
     try {
-        $sig = Get-AuthenticodeSignature -LiteralPath $ExePath -ErrorAction Stop
+        $sig = Get-AuthenticodeSignature -LiteralPath $resolvedPath -ErrorAction Stop
         $st = [string]$sig.Status
-        $sigCache[$ExePath] = $st
+        $sigCache[$resolvedPath] = $st
         return $st
     } catch {
-        $sigCache[$ExePath] = 'Error'
+        $sigCache[$resolvedPath] = 'Error'
         return 'Error'
     }
 }
@@ -93,12 +148,13 @@ $runKeys = @(
     @{ Label = 'HKLM32\Run';     Path = 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run' }
     @{ Label = 'HKLM32\RunOnce'; Path = 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce' }
 )
+$psProviderProps = @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')
 foreach ($rk in $runKeys) {
     if (Test-Path -LiteralPath $rk.Path) {
         $props = Get-ItemProperty -LiteralPath $rk.Path -ErrorAction SilentlyContinue
         if ($props) {
             foreach ($p in $props.PSObject.Properties) {
-                if ($p.Name -like 'PS*') { continue }
+                if ($psProviderProps -contains $p.Name) { continue }
                 $cmd = [string]$p.Value
                 $exe = Resolve-ExePath $cmd
                 [void]$runEntries.Add((New-PersistenceEntry -Source $rk.Label -Name $p.Name -Command $cmd -ExePath $exe -FlagMissing))
@@ -117,18 +173,21 @@ $wshShell = $null
 try {
     foreach ($sd in $startupDirs) {
         if ($sd.Path -and (Test-Path -LiteralPath $sd.Path)) {
-            Get-ChildItem -LiteralPath $sd.Path -File -ErrorAction SilentlyContinue |
+            Get-ChildItem -LiteralPath $sd.Path -File -Force -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -ne 'desktop.ini' } |
                 ForEach-Object {
                     $target = $_.FullName
+                    $cmdLine = $target
                     if ($_.Extension -eq '.lnk') {
                         try {
                             if (-not $wshShell) { $wshShell = New-Object -ComObject WScript.Shell }
                             $lnk = $wshShell.CreateShortcut($_.FullName)
                             if ($lnk.TargetPath) { $target = $lnk.TargetPath }
+                            $lnkArgs = if ($lnk.Arguments) { ([string]$lnk.Arguments).Trim() } else { '' }
+                            $cmdLine = if ($lnkArgs) { "$target $lnkArgs" } else { $target }
                         } catch { }
                     }
-                    [void]$startupFiles.Add((New-PersistenceEntry -Source $sd.Label -Name $_.Name -Command $target -ExePath $target))
+                    [void]$startupFiles.Add((New-PersistenceEntry -Source $sd.Label -Name $_.Name -Command $cmdLine -ExePath $target))
                 }
         }
     }
@@ -140,38 +199,67 @@ try {
 
 # --- 3. Non-Microsoft Scheduled Tasks ---
 $tasksList = New-Object System.Collections.Generic.List[object]
-Get-ScheduledTask -ErrorAction SilentlyContinue |
-    Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' } |
-    ForEach-Object {
-        $firstAct = $_.Actions | Select-Object -First 1
-        $act = ($_.Actions | ForEach-Object {
-            if ($_.PSObject.Properties['Execute'] -and $_.Execute) { ("$($_.Execute) $($_.Arguments)").Trim() }
-            elseif ($_.PSObject.Properties['ClassId'] -and $_.ClassId) { "COM:$($_.ClassId)" }
-            else { '' }
-        }) -join ' ; '
-        $exe = if ($firstAct -and $firstAct.PSObject.Properties['Execute'] -and $firstAct.Execute) { Resolve-ExePath ([string]$firstAct.Execute) } else { '' }
-        [void]$tasksList.Add((New-PersistenceEntry -Source 'ScheduledTask' -Name "$($_.TaskPath)$($_.TaskName)" -Command $act -ExePath $exe))
+$tasksFallback = $null
+if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+    Get-ScheduledTask -ErrorAction SilentlyContinue |
+        Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' } |
+        ForEach-Object {
+            $firstAct = $_.Actions | Select-Object -First 1
+            $act = ($_.Actions | ForEach-Object {
+                if ($_.PSObject.Properties['Execute'] -and $_.Execute) { ("$($_.Execute) $($_.Arguments)").Trim() }
+                elseif ($_.PSObject.Properties['ClassId'] -and $_.ClassId) { "COM:$($_.ClassId)" }
+                else { '' }
+            }) -join ' ; '
+            $exe = if ($firstAct -and $firstAct.PSObject.Properties['Execute'] -and $firstAct.Execute) { Resolve-ExePath ([string]$firstAct.Execute) } else { '' }
+            [void]$tasksList.Add((New-PersistenceEntry -Source 'ScheduledTask' -Name "$($_.TaskPath)$($_.TaskName)" -Command $act -ExePath $exe))
+        }
+} else {
+    $tasksFallback = 'Used schtasks /query /fo csv /v positional fallback (Get-ScheduledTask unavailable).'
+    try {
+        $stLines = @(& schtasks.exe /query /fo csv /v 2>$null)
+        $headerName = $null
+        for ($li = 0; $li -lt $stLines.Count; $li++) {
+            $line = $stLines[$li]
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $cols = ConvertFrom-SchtasksCsvRow $line
+            if ($cols.Count -le 8) { continue }
+            if ($null -eq $headerName) { $headerName = $cols[1]; continue }
+            if ($cols[1] -eq $headerName) { continue }
+            $tName = $cols[1].Trim()
+            $tCmd  = $cols[8].Trim()
+            if (-not $tName -or $tName -like '\Microsoft\*') { continue }
+            $exe = Resolve-ExePath $tCmd
+            [void]$tasksList.Add((New-PersistenceEntry -Source 'ScheduledTask' -Name $tName -Command $tCmd -ExePath $exe))
+        }
+    } catch {
+        $tasksFallback = "Unavailable ($($_.Exception.Message.Trim()))"
     }
+}
 
 # --- 4. Non-svchost Automatic Windows Services ---
 $svcList = New-Object System.Collections.Generic.List[object]
+$svchostPattern = "^${sysRootEsc}\\(system32|syswow64)\\svchost\.exe$"
 Get-CimInstance -ClassName Win32_Service -Filter "StartMode = 'Auto'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.PathName -and $_.PathName -notmatch 'svchost\.exe' } |
+    Where-Object { $_.PathName } |
     ForEach-Object {
-        $exe = Resolve-ExePath ([string]$_.PathName)
+        $pathName = [string]$_.PathName
+        $exe = Resolve-ExePath $pathName
+        if ($exe -match $svchostPattern) { return }
         $isWin = ($exe -match "^${sysRootEsc}\\")
-        if (-not $isWin) {
-            [void]$svcList.Add((New-PersistenceEntry -Source 'AutoService' -Name ([string]$_.Name) -Command ([string]$_.PathName) -ExePath $exe))
+        $isUnusual = (Test-UnusualPath $exe) -or (Test-UnusualPath $pathName)
+        if (-not $isWin -or $isUnusual) {
+            [void]$svcList.Add((New-PersistenceEntry -Source 'AutoService' -Name ([string]$_.Name) -Command $pathName -ExePath $exe))
         }
     }
 
 # --- 5. WMI Event Subscriptions ---
 $wmiList = New-Object System.Collections.Generic.List[object]
+$wmiNote = $null
 try {
-    $filters = @(Get-CimInstance -Namespace root\subscription -ClassName __EventFilter -ErrorAction SilentlyContinue)
-    $cmdCons = @(Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction SilentlyContinue)
-    $scrCons = @(Get-CimInstance -Namespace root\subscription -ClassName ActiveScriptEventConsumer -ErrorAction SilentlyContinue)
-    $binds   = @(Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding -ErrorAction SilentlyContinue)
+    $filters = @(Get-CimInstance -Namespace root\subscription -ClassName __EventFilter -ErrorAction Stop)
+    $cmdCons = @(Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction Stop)
+    $scrCons = @(Get-CimInstance -Namespace root\subscription -ClassName ActiveScriptEventConsumer -ErrorAction Stop)
+    $binds   = @(Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding -ErrorAction Stop)
 
     foreach ($c in $cmdCons) {
         $item = [PSCustomObject]@{
@@ -209,7 +297,9 @@ try {
             })
         }
     }
-} catch { }
+} catch {
+    $wmiNote = "Unavailable ($($_.Exception.Message.Trim()))"
+}
 
 # --- 6. Winlogon Configuration ---
 $wlPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
@@ -221,7 +311,7 @@ $wlAnomalies = New-Object System.Collections.Generic.List[string]
 if ($wlShell -and $wlShell.Trim().ToLowerInvariant() -ne 'explorer.exe') {
     [void]$wlAnomalies.Add("Non-default Winlogon Shell: '$wlShell'")
 }
-if ($wlUserinit -and $wlUserinit -notmatch "^${sysRootEsc}\\system32\\userinit\.exe,?$") {
+if ($wlUserinit -and $wlUserinit.Trim() -notmatch "^${sysRootEsc}\\system32\\userinit\.exe,?$") {
     [void]$wlAnomalies.Add("Non-default Winlogon Userinit: '$wlUserinit'")
 }
 if ($wlNotify) {
@@ -235,8 +325,10 @@ $winlogonObj = [PSCustomObject]@{
 }
 
 $result = [PSCustomObject]@{
-    timestamp = (Get-Date).ToString('o')
-    hostname  = $env:COMPUTERNAME
+    timestamp      = (Get-Date).ToString('o')
+    hostname       = $env:COMPUTERNAME
+    wmi_note       = $wmiNote
+    tasks_fallback = $tasksFallback
     summary   = [PSCustomObject]@{
         run_entries_count   = $runEntries.Count
         startup_files_count = $startupFiles.Count

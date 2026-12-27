@@ -35,24 +35,33 @@ function Add-SecCheck([string]$Name, [string]$Status, [string]$Value, [string]$D
 $defender = $null
 try {
     $mp = Get-MpComputerStatus -ErrorAction Stop
-    $rtp = [bool]$mp.RealTimeProtectionEnabled
-    $tp  = $mp.IsTamperProtected
-    $sigAge = $mp.AntivirusSignatureAge
-    $sigVer = [string]$mp.AntivirusSignatureVersion
-    $sigDate = if ($mp.AntivirusSignatureLastUpdated) { ([datetime]$mp.AntivirusSignatureLastUpdated).ToString('yyyy-MM-dd HH:mm') } else { 'N/A' }
-    $lastQuick = if ($mp.QuickScanStartTime) { ([datetime]$mp.QuickScanStartTime).ToString('yyyy-MM-dd HH:mm') } else { 'Never / N/A' }
-    $defender = @{
-        rtp_enabled      = $rtp
-        tamper_protected = $tp
-        signature_ver    = $sigVer
-        signature_age_d  = $sigAge
-        signature_date   = $sigDate
-        last_quick_scan  = $lastQuick
+    if (-not $mp) {
+        Add-SecCheck 'Defender Status' 'Unavailable' 'N/A' 'Get-MpComputerStatus returned empty result'
+    } else {
+        $rtp = [bool]$mp.RealTimeProtectionEnabled
+        $tp  = $mp.IsTamperProtected
+        $sigAge = $mp.AntivirusSignatureAge
+        $sigVer = [string]$mp.AntivirusSignatureVersion
+        $sigDate = if ($mp.AntivirusSignatureLastUpdated -and ([datetime]$mp.AntivirusSignatureLastUpdated).Year -gt 1601) {
+            ([datetime]$mp.AntivirusSignatureLastUpdated).ToString('yyyy-MM-dd HH:mm')
+        } else { 'N/A' }
+        $lastQuick = if ($mp.QuickScanStartTime -and ([datetime]$mp.QuickScanStartTime).Year -gt 1601) {
+            ([datetime]$mp.QuickScanStartTime).ToString('yyyy-MM-dd HH:mm')
+        } else { 'Never' }
+        $defender = @{
+            rtp_enabled      = $rtp
+            tamper_protected = $tp
+            signature_ver    = $sigVer
+            signature_age_d  = $sigAge
+            signature_date   = $sigDate
+            last_quick_scan  = $lastQuick
+        }
+        $rtpStatus = if ($rtp) { 'OK' } else { 'Warn' }
+        Add-SecCheck 'Defender Real-Time Protection' $rtpStatus ($(if ($rtp) { 'Enabled' } else { 'Disabled' })) "TamperProtection=$tp | LastQuickScan=$lastQuick"
+        $sigStatus = if ($null -eq $sigAge) { 'Info' } elseif ($sigAge -le 7) { 'OK' } else { 'Warn' }
+        $sigVal = if ($null -eq $sigAge) { "Age: N/A ($sigDate)" } else { "Age: $sigAge d ($sigDate)" }
+        Add-SecCheck 'Defender Signatures' $sigStatus $sigVal "Version=$sigVer"
     }
-    $rtpStatus = if ($rtp) { 'OK' } else { 'Warn' }
-    Add-SecCheck 'Defender Real-Time Protection' $rtpStatus ($(if ($rtp) { 'Enabled' } else { 'Disabled' })) "TamperProtection=$tp | LastQuickScan=$lastQuick"
-    $sigStatus = if ($null -ne $sigAge -and $sigAge -le 7) { 'OK' } else { 'Warn' }
-    Add-SecCheck 'Defender Signatures' $sigStatus "Age: $sigAge d ($sigDate)" "Version=$sigVer"
 } catch {
     Add-SecCheck 'Defender Status' 'Unavailable' 'N/A' $_.Exception.Message.Trim()
 }
@@ -62,7 +71,7 @@ $fwProfiles = @()
 try {
     $fwRaw = @(Get-NetFirewallProfile -ErrorAction Stop)
     foreach ($fp in $fwRaw) {
-        $enabled = [bool]$fp.Enabled
+        $enabled = ([string]$fp.Enabled -eq 'True')
         $fwProfiles += @{
             name    = [string]$fp.Name
             enabled = $enabled
@@ -71,7 +80,29 @@ try {
         Add-SecCheck "Firewall ($($fp.Name))" ($(if ($enabled) { 'OK' } else { 'Warn' })) ($(if ($enabled) { 'Enabled' } else { 'Disabled' })) "DefaultInbound=$($fp.DefaultInboundAction)"
     }
 } catch {
-    Add-SecCheck 'Firewall Profiles' 'Unavailable' 'N/A' "Run elevated to query ($($_.Exception.Message.Trim()))"
+    $fwBase = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy'
+    $fwMap = @(
+        @{ Name = 'Domain';  Key = "$fwBase\DomainProfile" }
+        @{ Name = 'Private'; Key = "$fwBase\StandardProfile" }
+        @{ Name = 'Public';  Key = "$fwBase\PublicProfile" }
+    )
+    $foundAny = $false
+    foreach ($fm in $fwMap) {
+        $val = (Get-ItemProperty -LiteralPath $fm.Key -Name 'EnableFirewall' -ErrorAction SilentlyContinue).EnableFirewall
+        if ($null -ne $val) {
+            $foundAny = $true
+            $enabled = ([int]$val -eq 1)
+            $fwProfiles += @{
+                name    = $fm.Name
+                enabled = $enabled
+                inbound = 'Unknown (registry fallback)'
+            }
+            Add-SecCheck "Firewall ($($fm.Name))" ($(if ($enabled) { 'OK' } else { 'Warn' })) ($(if ($enabled) { 'Enabled' } else { 'Disabled' })) 'Registry fallback'
+        }
+    }
+    if (-not $foundAny) {
+        Add-SecCheck 'Firewall Profiles' 'Unavailable' 'N/A' "Run elevated to query ($($_.Exception.Message.Trim()))"
+    }
 }
 
 # 3. UAC Configuration
@@ -79,11 +110,12 @@ $uacPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $uac = $null
 try {
     $up = Get-ItemProperty -LiteralPath $uacPath -ErrorAction Stop
-    if ($null -eq $up.EnableLUA -or $null -eq $up.ConsentPromptBehaviorAdmin) {
-        Add-SecCheck 'UAC Configuration' 'Unavailable' 'N/A' 'EnableLUA or ConsentPromptBehaviorAdmin property missing'
+    if ($null -eq $up.EnableLUA) {
+        Add-SecCheck 'UAC Configuration' 'Unavailable' 'N/A' 'EnableLUA property missing'
     } else {
         $enableLua = [int]$up.EnableLUA
-        $consentAdmin = [int]$up.ConsentPromptBehaviorAdmin
+        $consentDefaulted = ($null -eq $up.ConsentPromptBehaviorAdmin)
+        $consentAdmin = if ($consentDefaulted) { 5 } else { [int]$up.ConsentPromptBehaviorAdmin }
         $secureDesktop = if ($null -ne $up.PromptOnSecureDesktop) { [int]$up.PromptOnSecureDesktop } else { -1 }
         $uac = [PSCustomObject]@{
             enable_lua             = $enableLua
@@ -100,7 +132,9 @@ try {
             5 { 'Prompt for consent (non-Windows binaries)' }
             default { "Level $consentAdmin" }
         }
-        Add-SecCheck 'UAC Configuration' $uacStatus ($(if ($enableLua -eq 1) { "Enabled ($uacDesc)" } else { 'Disabled (EnableLUA=0)' })) "PromptOnSecureDesktop=$secureDesktop"
+        $uacDetail = "PromptOnSecureDesktop=$secureDesktop"
+        if ($consentDefaulted) { $uacDetail += ' | ConsentPromptBehaviorAdmin missing (default 5 assumed)' }
+        Add-SecCheck 'UAC Configuration' $uacStatus ($(if ($enableLua -eq 1) { "Enabled ($uacDesc)" } else { 'Disabled (EnableLUA=0)' })) $uacDetail
     }
 } catch {
     Add-SecCheck 'UAC Configuration' 'Unavailable' 'N/A' $_.Exception.Message.Trim()
@@ -113,24 +147,34 @@ try {
     $secureBoot = [bool]$sb
     Add-SecCheck 'Secure Boot' ($(if ($sb) { 'OK' } else { 'Warn' })) ($(if ($sb) { 'Enabled' } else { 'Disabled' })) 'UEFI firmware check'
 } catch {
-    Add-SecCheck 'Secure Boot' 'Unavailable' 'N/A' $_.Exception.Message.Trim()
+    $sbReg = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name 'UEFISecureBootEnabled' -ErrorAction SilentlyContinue).UEFISecureBootEnabled
+    if ($null -ne $sbReg) {
+        $secureBoot = ([int]$sbReg -eq 1)
+        Add-SecCheck 'Secure Boot' ($(if ($secureBoot) { 'OK' } else { 'Warn' })) ($(if ($secureBoot) { 'Enabled' } else { 'Disabled' })) 'Registry fallback (UEFISecureBootEnabled)'
+    } else {
+        Add-SecCheck 'Secure Boot' 'Unavailable' 'N/A' $_.Exception.Message.Trim()
+    }
 }
 
 # 5. BitLocker Encryption Status
 $bitlocker = @()
 try {
     $blRaw = @(Get-BitLockerVolume -ErrorAction Stop)
-    foreach ($bv in $blRaw) {
-        $ps = [string]$bv.ProtectionStatus
-        $vs = [string]$bv.VolumeStatus
-        $bitlocker += @{
-            mount      = [string]$bv.MountPoint
-            protection = $ps
-            status     = $vs
-            pct        = $bv.EncryptionPercentage
+    if ($blRaw.Count -eq 0) {
+        Add-SecCheck 'BitLocker Encryption' 'Info' 'No volumes' 'Get-BitLockerVolume returned zero volumes'
+    } else {
+        foreach ($bv in $blRaw) {
+            $ps = [string]$bv.ProtectionStatus
+            $vs = [string]$bv.VolumeStatus
+            $bitlocker += @{
+                mount      = [string]$bv.MountPoint
+                protection = $ps
+                status     = $vs
+                pct        = $bv.EncryptionPercentage
+            }
+            $blStatus = if ($ps -eq 'On') { 'OK' } else { 'Info' }
+            Add-SecCheck "BitLocker ($($bv.MountPoint))" $blStatus "$ps ($vs)" "Encrypted=$($bv.EncryptionPercentage)%"
         }
-        $blStatus = if ($ps -eq 'On') { 'OK' } else { 'Info' }
-        Add-SecCheck "BitLocker ($($bv.MountPoint))" $blStatus "$ps ($vs)" "Encrypted=$($bv.EncryptionPercentage)%"
     }
 } catch {
     Add-SecCheck 'BitLocker Encryption' 'Unavailable' 'N/A' "Run elevated / edition may not support BitLocker ($($_.Exception.Message.Trim()))"
@@ -144,7 +188,7 @@ try {
     $recent90 = @($hfs | Where-Object { $_.InstalledOn -ge (Get-Date).AddDays(-90) }).Count
     $latestDate = if ($latest) { ([datetime]$latest.InstalledOn).ToString('yyyy-MM-dd') } else { 'N/A' }
     $latestId = if ($latest) { [string]$latest.HotFixID } else { 'N/A' }
-    $daysSince = if ($latest) { [int]((Get-Date) - [datetime]$latest.InstalledOn).TotalDays } else { $null }
+    $daysSince = if ($latest) { [Math]::Max(0, [int]((Get-Date) - [datetime]$latest.InstalledOn).TotalDays) } else { $null }
     $updates = @{
         latest_id   = $latestId
         latest_date = $latestDate
@@ -152,7 +196,7 @@ try {
         count_90d   = $recent90
         total_found = $hfs.Count
     }
-    $updStatus = if ($null -ne $daysSince -and $daysSince -le 60) { 'OK' } else { 'Warn' }
+    $updStatus = if ($null -eq $daysSince) { 'Info' } elseif ($daysSince -le 60) { 'OK' } else { 'Warn' }
     $detailUpd = if ($null -ne $daysSince) { "$daysSince d ago | $recent90 update(s) in last 90d" } else { 'No InstalledOn timestamps available' }
     Add-SecCheck 'Windows Security Updates' $updStatus "Latest: $latestId ($latestDate)" $detailUpd
 } catch {
@@ -163,8 +207,12 @@ try {
 $smb1 = $null
 try {
     $sc = Get-SmbServerConfiguration -ErrorAction Stop
-    $smb1 = [bool]$sc.EnableSMB1Protocol
-    Add-SecCheck 'SMBv1 Protocol' ($(if (-not $smb1) { 'OK' } else { 'Warn' })) ($(if ($smb1) { 'Enabled (legacy risk)' } else { 'Disabled' })) "EnableSMB2Protocol=$($sc.EnableSMB2Protocol)"
+    if ($null -eq $sc -or $null -eq $sc.EnableSMB1Protocol) {
+        Add-SecCheck 'SMBv1 Protocol' 'Unavailable' 'N/A' 'EnableSMB1Protocol property not returned'
+    } else {
+        $smb1 = [bool]$sc.EnableSMB1Protocol
+        Add-SecCheck 'SMBv1 Protocol' ($(if (-not $smb1) { 'OK' } else { 'Warn' })) ($(if ($smb1) { 'Enabled (legacy risk)' } else { 'Disabled' })) "EnableSMB2Protocol=$($sc.EnableSMB2Protocol)"
+    }
 } catch {
     $regSmb1 = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1' -ErrorAction SilentlyContinue).SMB1
     if ($null -ne $regSmb1) {
