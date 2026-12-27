@@ -10,18 +10,22 @@ description: >-
 
 # Windows PC Audit & Debloat Skill
 
-A safe, read-first workflow for diagnosing and debloating Windows 10/11 machines
+A safe, read-first workflow for diagnosing and debloating Windows 7/8.1/10/11 machines
 **either directly on the current PC (Local Mode) or over plain SSH (Remote Mode)**,
-hardened for low-spec hardware (slow CPUs, 4 GB RAM, 5400 RPM mechanical HDDs).
+hardened for low-spec hardware (slow CPUs, 4 GB RAM, 5400 RPM mechanical HDDs),
+non-English locales, and PowerShell 5.1.
 
 ## Core Safety Rules
 
 1. **Audit first, never modify without approval:** Always run the read-only
    audit first, summarize findings and a health score, and get user confirmation
    before uninstalling or disabling anything.
-2. **Protect constrained hardware:** Never run recursive `C:\` scans, never query
+2. **Protect constrained & older hardware:** Never run recursive `C:\` scans, never query
    `Win32_Product` (triggers MSI repair storms), never trigger full antivirus
    scans, and avoid `winget list` if its source index sync stalls on a slow HDD.
+   Scripts include Win 7/8.1 `Get-Command` guards / WMI fallbacks, bounded Event Log
+   reads, `InvariantCulture` parsing for non-English locales, and child-process
+   timeouts (`-StepTimeoutSeconds` in `run-audit-only.ps1`).
 3. **Safety boundaries:**
    - **Never touch:** Windows Defender real-time protection, Windows Update core, browser profiles/bookmarks/passwords, OneDrive files, lock screen / Windows Spotlight backgrounds (do **not** set `BackgroundAccessApplications\GlobalUserDisabled = 1`), or essential Store apps (Store, Calculator, Photos, Paint, Snipping Tool, Camera, Sticky Notes, Language Packs, codecs).
    - **Never touch during standard cleanup (opt-in with explicit approval only):** Personal files (only surface large files in `audit-disk-space.ps1` and delete only if explicitly approved) and hardware drivers (never uninstall working drivers; only install official Microsoft Update drivers via `update-drivers.ps1` or remove confirmed errored ghost devices when explicitly approved).
@@ -42,6 +46,7 @@ hardened for low-spec hardware (slow CPUs, 4 GB RAM, 5400 RPM mechanical HDDs).
 | [references/manifest-schema.md](./references/manifest-schema.md) | Manifest JSON schema, resume checks, SHA-256 plan integrity, completion semantics. |
 | [references/ssh-setup.md](./references/ssh-setup.md) | Remote Mode OpenSSH setup (Capability + verified MSI fallback), `-EncodedCommand` key setup, ControlMaster, teardown. |
 | [references/browser-migration.md](./references/browser-migration.md) | Opt-in `migrate-browser.ps1` workflow (Brave, LibreWolf, Firefox). |
+| [docs/hardening/hardening-report.md](./docs/hardening/hardening-report.md) | Detailed hardening audit, edge-case fixes, and test coverage (18 modules, 502 assertions). |
 
 ---
 
