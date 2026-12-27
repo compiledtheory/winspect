@@ -31,7 +31,7 @@ param(
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Continue'
-. (Join-Path (Join-Path $PSScriptRoot 'lib') 'common.ps1')
+. (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'lib') 'common.ps1')
 
 $endTime   = Get-Date
 $startTime = $endTime.AddDays(-$DaysBack)

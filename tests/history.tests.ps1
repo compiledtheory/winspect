@@ -1,6 +1,6 @@
 # History snapshot & Compare tab tests
-$histScript   = Join-Path $ScriptsDir 'manage-history.ps1'
-$reportScript = Join-Path $ScriptsDir 'generate-report.ps1'
+$histScript   = Join-Path (Join-Path $ScriptsDir 'report') 'manage-history.ps1'
+$reportScript = Join-Path (Join-Path $ScriptsDir 'report') 'generate-report.ps1'
 
 $histDir = Join-Path $TmpRoot 'hist runs'
 New-Item -Path $histDir -ItemType Directory -Force | Out-Null

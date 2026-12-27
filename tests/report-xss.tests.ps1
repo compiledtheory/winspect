@@ -1,5 +1,5 @@
 # HTML escaping, XSS safety, file:/// URI encoding, and null severity tests for generate-report.ps1
-$reportScript = Join-Path $ScriptsDir 'generate-report.ps1'
+$reportScript = Join-Path (Join-Path $ScriptsDir 'report') 'generate-report.ps1'
 $xssDir = Join-Path $TmpRoot 'xss report'
 New-Item -Path $xssDir -ItemType Directory -Force | Out-Null
 

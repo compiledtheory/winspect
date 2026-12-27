@@ -1,5 +1,5 @@
 # Integration tests: real powershell.exe -File -DryRun with comma-joined -Exclude
-$cleanupPath = Join-Path $ScriptsDir 'cleanup-bloat.ps1'
+$cleanupPath = Join-Path (Join-Path $ScriptsDir 'cleanup') 'cleanup-bloat.ps1'
 $psExe = if (Get-Command powershell.exe -ErrorAction SilentlyContinue) { 'powershell.exe' } elseif (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { $null }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 

@@ -1,5 +1,5 @@
 # Browser migration safety gate & ownership tests
-$migratePath = Join-Path $ScriptsDir 'migrate-browser.ps1'
+$migratePath = Join-Path (Join-Path $ScriptsDir 'cleanup') 'migrate-browser.ps1'
 Assert-Throws { & $migratePath -Action RemoveOld -OldBrowser Chrome } 'MigrateBrowser: RemoveOld refused without -ConfirmMigrationComplete' 'REMOVAL_REFUSED'
 
 Import-ScriptFunctions -Path $migratePath -Names @('Test-OwnedByBrowser')

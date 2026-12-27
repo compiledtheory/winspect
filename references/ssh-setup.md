@@ -95,10 +95,10 @@ Windows OpenSSH accepts multiplexed sessions over a Unix-domain `ControlMaster` 
 ssh -MNf -o ControlPath=/tmp/ssh-win-audit.sock <user>@<host>
 ```
 
-Then execute any script in `scripts/` through [run-remote-ps1.sh](../scripts/run-remote-ps1.sh):
+Then execute any script in `scripts/` through [run-remote-ps1.sh](../scripts/remote/run-remote-ps1.sh):
 
 ```bash
-./scripts/run-remote-ps1.sh <user>@<host> ./scripts/audit-system.ps1
+./scripts/remote/run-remote-ps1.sh <user>@<host> ./scripts/audit/audit-system.ps1
 ```
 
 ### Windows Controller
@@ -130,7 +130,7 @@ ssh <user>@<host> "powershell -NoProfile -NonInteractive -EncodedCommand $encode
 Once key auth is active, run scripts directly via `scp` + `ssh`:
 
 ```powershell
-scp .\scripts\audit-system.ps1 <user>@<host>:ag_tmp.ps1
+scp .\scripts\audit\audit-system.ps1 <user>@<host>:ag_tmp.ps1
 ssh <user>@<host> "powershell -NoProfile -ExecutionPolicy Bypass -File %USERPROFILE%\ag_tmp.ps1 & del /f /q %USERPROFILE%\ag_tmp.ps1"
 ```
 

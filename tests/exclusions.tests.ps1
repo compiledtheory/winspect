@@ -1,5 +1,5 @@
 # Unit tests for exclusion normalization, matching, and pre/post verification
-$cleanupPath = Join-Path $ScriptsDir 'cleanup-bloat.ps1'
+$cleanupPath = Join-Path (Join-Path $ScriptsDir 'cleanup') 'cleanup-bloat.ps1'
 
 Import-ScriptFunctions -Path $cleanupPath -Names @(
     'Resolve-ExclusionList','Test-TokenMatchesExclusion','Test-IsExcluded',

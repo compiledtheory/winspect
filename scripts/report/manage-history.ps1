@@ -30,7 +30,7 @@ param(
     [string]$Target = $env:COMPUTERNAME,
     [string]$Hostname,
     [string]$MachineUuid,
-    [string]$RunsDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'runs'),
+    [string]$RunsDir = (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'runs'),
     [string]$HistoryPath,
 
     [string]$AuditPayloadPath,

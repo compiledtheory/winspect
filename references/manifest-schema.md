@@ -2,16 +2,16 @@
 
 Load this reference when creating, updating, verifying, or resuming a run manifest in `runs/<target>_<run_id>.json` (git-ignored).
 
-Create a manifest via [manage-manifest.ps1](../scripts/manage-manifest.ps1) (or write the JSON directly into `./runs/` when running from Linux/macOS):
+Create a manifest via [manage-manifest.ps1](../scripts/report/manage-manifest.ps1) (or write the JSON directly into `./runs/` when running from Linux/macOS):
 
 ```powershell
 # Choose -Mode based on the user's pre-flight answer ('local' or 'remote')
-.\scripts\manage-manifest.ps1 -Action new -Mode local -Target $env:COMPUTERNAME
+.\scripts\report\manage-manifest.ps1 -Action new -Mode local -Target $env:COMPUTERNAME
 ```
 
 Update the active manifest after every completed step (especially after plan approval and before a reboot, so a resumed session immediately knows what was approved and which steps remain).
 
-[manage-manifest.ps1](../scripts/manage-manifest.ps1) enforces:
+[manage-manifest.ps1](../scripts/report/manage-manifest.ps1) enforces:
 - **Atomic writes** (temp file + atomic replace)
 - **Per-step states & attempt metadata** (`pending`, `in_progress`, `done`, `failed`, `skipped`, `interrupted`)
 - **Interrupted-operation detection** on `-Action resume`

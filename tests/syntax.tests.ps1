@@ -1,7 +1,7 @@
 # AST syntax & approved-verb checks for every script in scripts/
 $approved = (Get-Verb).Verb
 
-Get-ChildItem -Path $ScriptsDir -Filter '*.ps1' -File | ForEach-Object {
+Get-ChildItem -Path $ScriptsDir -Filter '*.ps1' -File -Recurse | ForEach-Object {
     $t = $null; $e = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$t, [ref]$e)
     Assert-True ($e.Count -eq 0) "AST syntax check: $($_.Name)" ($(if ($e.Count -gt 0) { $e[0].Message } else { '' }))

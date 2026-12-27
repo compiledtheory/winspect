@@ -1,14 +1,14 @@
 # Cleanup Switch Reference, Exclusion Gate & `chkdsk` Modes
 
-Load this reference when preparing or executing [cleanup-bloat.ps1](../scripts/cleanup-bloat.ps1) or recommending post-cleanup filesystem checks.
+Load this reference when preparing or executing [cleanup-bloat.ps1](../scripts/cleanup/cleanup-bloat.ps1) or recommending post-cleanup filesystem checks.
 
 ## Invocation Examples
 
 ```powershell
 # Native array, comma-separated string (safe under -File), or file input
-.\scripts\cleanup-bloat.ps1 -Tier2OEM -Exclude HPPrinterControl,OneNote -DryRun
-.\scripts\cleanup-bloat.ps1 -Tier2OEM -Exclude @('HPPrinterControl','OneNote') -DryRun
-.\scripts\cleanup-bloat.ps1 -Tier2OEM -ExcludeFile .\keep.txt -DryRun
+.\scripts\cleanup\cleanup-bloat.ps1 -Tier2OEM -Exclude HPPrinterControl,OneNote -DryRun
+.\scripts\cleanup\cleanup-bloat.ps1 -Tier2OEM -Exclude @('HPPrinterControl','OneNote') -DryRun
+.\scripts\cleanup\cleanup-bloat.ps1 -Tier2OEM -ExcludeFile .\keep.txt -DryRun
 ```
 
 ## Exclusion Integrity Gate

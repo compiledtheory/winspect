@@ -1,5 +1,5 @@
 # Manifest path resolution & atomic write tests (relative, spaces, different cwd)
-$manifestPath = Join-Path $ScriptsDir 'manage-manifest.ps1'
+$manifestPath = Join-Path (Join-Path $ScriptsDir 'report') 'manage-manifest.ps1'
 
 $spaceDir = Join-Path $TmpRoot 'dir with spaces'
 $otherCwd = Join-Path $TmpRoot 'other cwd'

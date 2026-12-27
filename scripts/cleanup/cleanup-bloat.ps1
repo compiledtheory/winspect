@@ -46,7 +46,7 @@ if ($RequireApprovedPlan -or $ManifestPath) {
         Write-Output "[ERROR] [APPROVAL-GATE] -RequireApprovedPlan requires -ManifestPath."
         exit 2
     }
-    $mmScript = Join-Path $PSScriptRoot 'manage-manifest.ps1'
+    $mmScript = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'report') 'manage-manifest.ps1'
     if (-not (Test-Path -LiteralPath $mmScript)) {
         Write-Output "[ERROR] [APPROVAL-GATE] manage-manifest.ps1 not found at $mmScript"
         exit 3

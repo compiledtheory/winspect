@@ -44,7 +44,7 @@ param(
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 
-. (Join-Path (Join-Path $PSScriptRoot 'lib') 'common.ps1')
+. (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'lib') 'common.ps1')
 
 if (-not $ManifestPath -and -not $HealthMetricsPath -and -not $AuditPayloadPath) {
     throw "Specify -ManifestPath, -HealthMetricsPath (with -AuditOnly), -AuditPayloadPath (with -AuditOnly), or a combination."
@@ -232,8 +232,10 @@ $notesSection = ''
 if ($m -and @($m.notes).Count -gt 0) {
     $notesItems = (@($m.notes) | ForEach-Object { "<li>$(Esc $_)</li>" }) -join "`n"
     $notesSection = @"
-  <h2>Notes</h2>
-  <div class="card"><ul>$notesItems</ul></div>
+  <div class="notes-inline">
+    <div class="notes-inline-title">Notes</div>
+    <ul>$notesItems</ul>
+  </div>
 "@
 }
 
@@ -275,7 +277,7 @@ if ($hm) {
         $batBarCls = if ($chgNum -le 20) { 'bar-fill bar-fail' } elseif ($chgNum -le 45) { 'bar-fill bar-warn' } else { 'bar-fill bar-ok' }
         @"
       <div class="bar-wrap"><div class="bar-head"><span>Charge Level</span><strong>$(Esc $bat.charge_pct)%</strong></div><div class="bar"><div class="$batBarCls" style="width:${chgNum}%"></div></div></div>
-      <div class="metrics-row metrics-6">
+      <div class="metrics-row metrics-3">
         <div class="mr"><span>Status</span><strong>$(Esc $bat.status)</strong></div>
         <div class="mr"><span>Power</span><strong>$(if($bat.on_ac_power){'AC'}else{'Battery'})</strong></div>
         <div class="mr"><span>Design</span><strong>$(Esc $designTxt)</strong></div>
@@ -389,14 +391,14 @@ if ($hm) {
     $cpuTempCls = if ($therm -and $null -ne $therm.cpu_temp_c) { if ([double]$therm.cpu_temp_c -ge 90) { 'fail' } elseif ([double]$therm.cpu_temp_c -ge 80) { 'warn' } else { 'ok' } } else { 'muted' }
     $gpuTempCls = if ($therm -and $null -ne $therm.gpu_temp_c) { if ([double]$therm.gpu_temp_c -ge 85) { 'fail' } elseif ([double]$therm.gpu_temp_c -ge 75) { 'warn' } else { 'ok' } } else { 'muted' }
     $thermBody = if ($therm -and $therm.available) {
-        $tNote = if ($therm.note) { "<div class=`"muted`" style=`"font-size:0.75rem;margin-top:8px;`">$(Esc $therm.note)</div>" } else { '' }
+        $tNote = if ($therm.note) { "<div class=`"card-foot`">$(Esc $therm.note)</div>" } else { '' }
         $tGpuUtil = if ($null -ne $therm.gpu_util_pct) { " &bull; $($therm.gpu_util_pct)% load" } else { '' }
         "<div class=`"mini-rows`">" +
         "<div class=`"mr`"><span>CPU</span><strong class=`"$cpuTempCls`">$cpuTempStr</strong></div>" +
-        "<div class=`"mr`"><span>CPU Sensor</span><strong class=`"muted`" style=`"font-weight:400;font-size:0.76rem;`">$(if($therm.cpu_source){Esc $therm.cpu_source}else{'N/A'})</strong></div>" +
+        "<div class=`"mr`"><span>CPU Sensor</span><strong class=`"muted`" style=`"font-weight:400;font-size:0.78rem;`">$(if($therm.cpu_source){Esc $therm.cpu_source}else{'N/A'})</strong></div>" +
         "<div class=`"mr`"><span>GPU</span><strong class=`"$gpuTempCls`">$gpuTempStr$tGpuUtil</strong></div>" +
-        "<div class=`"mr`"><span>GPU Model</span><strong class=`"muted`" style=`"font-weight:400;font-size:0.76rem;`">$(if($therm.gpu_name){Esc $therm.gpu_name}else{'N/A'})</strong></div>" +
-        "<div class=`"mr`"><span>GPU Sensor</span><strong class=`"muted`" style=`"font-weight:400;font-size:0.76rem;`">$(if($therm.gpu_source){Esc $therm.gpu_source}else{'N/A'})</strong></div>" +
+        "<div class=`"mr`"><span>GPU Model</span><strong class=`"muted`" style=`"font-weight:400;font-size:0.78rem;`">$(if($therm.gpu_name){Esc $therm.gpu_name}else{'N/A'})</strong></div>" +
+        "<div class=`"mr`"><span>GPU Sensor</span><strong class=`"muted`" style=`"font-weight:400;font-size:0.78rem;`">$(if($therm.gpu_source){Esc $therm.gpu_source}else{'N/A'})</strong></div>" +
         "</div>$tNote"
     } else {
         '<div class="empty">No readable temperature sensors exposed (ACPI requires elevation; GPU needs nvidia-smi or LibreHardwareMonitor).</div>'
@@ -455,14 +457,16 @@ $bootCardHtml
       </details>
     </div>
 
-    <div class="card">
-      <div class="card-head"><h3>Battery Health</h3><span class="chip">$(if($bat -and $bat.present){Esc $bat.status}else{'N/A'})</span></div>
-      $batBody
-    </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h3>Battery Health</h3><span class="chip">$(if($bat -and $bat.present){Esc $bat.status}else{'N/A'})</span></div>
+        $batBody
+      </div>
 
-    <div class="card">
-      <div class="card-head"><h3>CPU &amp; GPU Thermals</h3><span class="chip">$thermChip</span></div>
-      $thermBody
+      <div class="card">
+        <div class="card-head"><h3>CPU &amp; GPU Thermals</h3><span class="chip">$thermChip</span></div>
+        $thermBody
+      </div>
     </div>
   </div>
 "@
@@ -731,26 +735,39 @@ if ($netDiag) {
         "Enabled (Server: $(Esc $netDiag.proxy.server) | PAC: $(Esc $netDiag.proxy.auto_config_url))"
     } else { 'Direct (no system proxy)' }
 
-    $ndAnomHtml = if (@($netDiag.anomalies).Count -gt 0) {
-        (@($netDiag.anomalies) | ForEach-Object { "<li class=`"warn`">$(Esc $_)</li>" }) -join "`n"
-    } else { '<li class="muted">No anomalies detected.</li>' }
+    $ndAnomCount = @($netDiag.anomalies).Count
+    $ndAnomBlock = if ($ndAnomCount -gt 0) {
+        $ndAnomItems = (@($netDiag.anomalies) | ForEach-Object { "<li>$(Esc $_)</li>" }) -join "`n"
+        "<div class=`"inline-alert inline-alert-warn`"><strong>Configuration Anomalies ($ndAnomCount)</strong><ul class=`"clean`" style=`"margin-top:4px;`">$ndAnomItems</ul></div>"
+    } else {
+        '<div class="inline-meta">Configuration anomalies: <span class="ok">None detected</span></div>'
+    }
+    $ndBadgeCls = if ($ndStatus -eq 'Healthy') { 'pill-ok' } else { 'pill-warn' }
 
     $netDiagSection = @"
-      <div class="notice"><strong class="$ndCls">Diagnosis: $(Esc $ndStatus)</strong> &mdash; $(Esc $netDiag.diagnosis.detail)</div>
+    <section class="section-block">
+      <div class="section-head">
+        <div class="section-head-left">
+          <h3 class="section-title">Network Diagnostics</h3>
+          <span class="pill $ndBadgeCls" style="padding:2px 8px;font-size:0.72rem;">$(Esc $ndStatus)</span>
+        </div>
+        <span class="section-meta">$ndProxyTxt</span>
+      </div>
+      <p class="section-note">$(Esc $netDiag.diagnosis.detail)</p>
       <section class="kpis">
         <div class="kpi"><div class="k">Gateway ($(Esc $netDiag.gateway_ping.target))</div><div class="v">$ndGwTxt</div><div class="d">$(Esc $netDiag.gateway_ping.loss_pct)% loss</div></div>
         <div class="kpi"><div class="k">External ($(Esc $netDiag.external_ping.target))</div><div class="v">$ndExtTxt</div><div class="d">$(Esc $netDiag.external_ping.loss_pct)% loss</div></div>
         <div class="kpi"><div class="k">DNS Avg</div><div class="v">$ndDnsTxt</div><div class="d">$(@($netDiag.dns_tests).Count) test(s)</div></div>
-        <div class="kpi"><div class="k">Anomalies</div><div class="v $(if(@($netDiag.anomalies).Count -gt 0){'warn'}else{'ok'})">$(@($netDiag.anomalies).Count)</div><div class="d">$ndProxyTxt</div></div>
+        <div class="kpi"><div class="k">Anomalies</div><div class="v $(if($ndAnomCount -gt 0){'warn'}else{'ok'})">$ndAnomCount</div><div class="d">config checks</div></div>
       </section>
       <h2>Active Network Adapters ($(@($netDiag.adapters).Count))</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
         <table class="mini">
           <thead><tr><th>Adapter</th><th>Speed</th><th>IPv4</th><th>Gateway</th><th>DNS</th><th>Profile</th></tr></thead>
           <tbody>$ndAdapterRows</tbody>
         </table>
       </div>
-      <div class="grid-3" style="margin-bottom:16px;">
+      <div class="grid-3">
         <div class="card" style="padding:0;overflow:hidden;">
           <table class="mini"><thead><tr><th>DNS Test</th><th>Status</th><th class="num">Latency</th><th>IP</th></tr></thead><tbody>$ndDnsRows</tbody></table>
         </div>
@@ -759,7 +776,8 @@ if ($netDiag) {
         </div>
         $ndWifiHtml
       </div>
-      <div class="card"><div class="card-head"><h3>Configuration Anomalies</h3><span class="chip">$(@($netDiag.anomalies).Count)</span></div><ul class="clean">$ndAnomHtml</ul></div>
+      $ndAnomBlock
+    </section>
 "@
 }
 
@@ -794,7 +812,12 @@ if ($stDiag) {
 
     $stNote = if ($stDiag.note) { Esc $stDiag.note } else { 'SMART and vendor-specific health indicators are best-effort signals, not guarantees against sudden drive failure.' }
     $storageDiagSection = @"
-      <div class="notice"><strong>Disclaimer:</strong> $stNote</div>
+    <section class="section-block">
+      <div class="section-head">
+        <h3 class="section-title">Storage Diagnostics</h3>
+        <span class="section-meta">Last $(Esc $stDiag.days_back) days</span>
+      </div>
+      <p class="section-note">$stNote</p>
       <section class="kpis">
         <div class="kpi"><div class="k">Physical Disks</div><div class="v">$(Esc $stDiag.summary.disk_count)</div><div class="d">$(Esc $stDiag.summary.volume_count) volume(s)</div></div>
         <div class="kpi"><div class="k">NTFS Events ($(Esc $stDiag.days_back)d)</div><div class="v $(if([int]$stDiag.summary.ntfs_event_count -gt 0){'warn'}else{'ok'})">$(Esc $stDiag.summary.ntfs_event_count)</div><div class="d">filesystem log entries</div></div>
@@ -802,21 +825,21 @@ if ($stDiag) {
         <div class="kpi"><div class="k">Total Events</div><div class="v">$(Esc $stDiag.summary.total_events)</div><div class="d">last $(Esc $stDiag.days_back) days</div></div>
       </section>
       <h2>Physical Disks, SMART &amp; SSD Life</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
         <table class="mini">
           <thead><tr><th>Disk</th><th>Status</th><th>Temp</th><th>Power-On</th><th>Uncorr. Read Err</th><th>SSD Remaining Life</th></tr></thead>
           <tbody>$stDiskRows</tbody>
         </table>
       </div>
       <h2>Disk Response Times &amp; Throughput (Live Sample)</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
         <table class="mini">
           <thead><tr><th>Disk</th><th class="num">Avg Read</th><th class="num">Avg Write</th><th class="num">Read MB/s</th><th class="num">Write MB/s</th><th class="num">% Time</th><th class="num">Max Queue</th></tr></thead>
           <tbody>$stPerfRows</tbody>
         </table>
       </div>
       <h2>Partitions &amp; Filesystems</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
         <table class="mini">
           <thead><tr><th>Volume</th><th>FS</th><th class="num">Size</th><th class="num">Free</th><th class="num">Free %</th><th>Health</th></tr></thead>
           <tbody>$stVolRows</tbody>
@@ -829,6 +852,7 @@ if ($stDiag) {
           <tbody>$stEvtRows</tbody>
         </table>
       </div>
+    </section>
 "@
 }
 
@@ -867,8 +891,13 @@ if ($ne) {
     $neFwSubTxt   = if ($ne.PSObject.Properties['fw_error'] -and $ne.fw_error) { 'admin required' } else { 'enabled FW rules' }
     $neNote = if ($ne.note) { Esc $ne.note } else { 'A listening port is not automatically externally accessible. Firewall rules, network profiles, routing, and NAT affect actual exposure.' }
     $networkExposureSection = @"
-      <div class="notice"><strong>Exposure Note:</strong> $neNote</div>
-      <section class="kpis" style="grid-template-columns:repeat(5,minmax(0,1fr));">
+    <section class="section-block">
+      <div class="section-head">
+        <h3 class="section-title">Network Exposure</h3>
+        <span class="section-meta">$(Esc $ne.summary.flagged_count) flagged</span>
+      </div>
+      <p class="section-note">$neNote</p>
+      <section class="kpis kpis-5">
         <div class="kpi"><div class="k">TCP Listeners</div><div class="v">$(Esc $ne.summary.tcp_listen_count)</div><div class="d">$(Esc $ne.summary.non_localhost_tcp) non-localhost</div></div>
         <div class="kpi"><div class="k">UDP Endpoints</div><div class="v">$(Esc $ne.summary.udp_endpoint_count)</div><div class="d">observable</div></div>
         <div class="kpi"><div class="k">Flagged</div><div class="v $(if([int]$ne.summary.flagged_count -gt 0){'warn'}else{'ok'})">$(Esc $ne.summary.flagged_count)</div><div class="d">mgmt / unexpected</div></div>
@@ -876,37 +905,34 @@ if ($ne) {
         <div class="kpi"><div class="k">Net Profiles</div><div class="v">$(@($ne.network_profiles).Count)</div><div class="d">active interface(s)</div></div>
       </section>
       <h2>Flagged Listeners (Management / Unexpected)</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
         <table class="mini">
           <thead><tr><th>Proto</th><th class="num">Port</th><th>Service Hint</th><th>Scope</th><th>Address</th><th>Process (PID)</th><th>Service</th><th>Flags</th></tr></thead>
           <tbody>$neFlagRows</tbody>
         </table>
       </div>
       <h2>Listening TCP Ports ($(@($ne.tcp_listeners).Count))</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:10px;">
         <table class="mini">
           <thead><tr><th class="num">Port</th><th>Hint</th><th>Scope</th><th>Address</th><th>Process (PID)</th><th>Service</th><th>Executable Path</th></tr></thead>
           <tbody>$neTcpRows</tbody>
         </table>
       </div>
-      <details style="margin-bottom:16px;">
-        <summary style="cursor:pointer;padding:8px 0;font-size:0.78rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);">Listening UDP Endpoints ($(@($ne.udp_endpoints).Count))</summary>
-        <div class="card" style="padding:0;overflow:hidden;margin-top:6px;">
-          <table class="mini">
-            <thead><tr><th class="num">Port</th><th>Hint</th><th>Scope</th><th>Address</th><th>Process (PID)</th><th>Service</th></tr></thead>
-            <tbody>$neUdpRows</tbody>
-          </table>
-        </div>
+      <details class="sub-details">
+        <summary><span class="chev">&#9656;</span> Listening UDP Endpoints ($(@($ne.udp_endpoints).Count))</summary>
+        <table class="mini">
+          <thead><tr><th class="num">Port</th><th>Hint</th><th>Scope</th><th>Address</th><th>Process (PID)</th><th>Service</th></tr></thead>
+          <tbody>$neUdpRows</tbody>
+        </table>
       </details>
-      <details>
-        <summary style="cursor:pointer;padding:8px 0;font-size:0.78rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);">Enabled Inbound Allow Firewall Rules ($(@($ne.inbound_fw_rules).Count), showing up to 100)</summary>
-        <div class="card" style="padding:0;overflow:hidden;margin-top:6px;">
-          <table class="mini">
-            <thead><tr><th>Rule Name</th><th>Profile</th><th>Protocol</th><th class="num">Local Port</th><th>Remote Address</th></tr></thead>
-            <tbody>$neFwRows</tbody>
-          </table>
-        </div>
+      <details class="sub-details">
+        <summary><span class="chev">&#9656;</span> Enabled Inbound Allow Firewall Rules ($(@($ne.inbound_fw_rules).Count), showing up to 100)</summary>
+        <table class="mini">
+          <thead><tr><th>Rule Name</th><th>Profile</th><th>Protocol</th><th class="num">Local Port</th><th>Remote Address</th></tr></thead>
+          <tbody>$neFwRows</tbody>
+        </table>
       </details>
+    </section>
 "@
 }
 
@@ -927,29 +953,32 @@ if ($secCfg) {
 
     $scNote = if ($secCfg.note) { Esc $secCfg.note } else { 'PowerShell execution policy is reported for informational purposes only and is not treated as a security boundary.' }
     $securityConfigSection = @"
-      <div class="notice"><strong>Note:</strong> $scNote</div>
+    <section class="section-block">
+      <div class="section-head">
+        <h3 class="section-title">Security Configuration</h3>
+        <span class="section-meta">$(Esc $secCfg.summary.total_checks) checks</span>
+      </div>
+      <p class="section-note">$scNote</p>
       <section class="kpis">
         <div class="kpi"><div class="k">OK</div><div class="v ok">$(Esc $secCfg.summary.ok_count)</div><div class="d">checks passed</div></div>
         <div class="kpi"><div class="k">Warnings</div><div class="v $(if([int]$secCfg.summary.warn_count -gt 0){'warn'}else{'ok'})">$(Esc $secCfg.summary.warn_count)</div><div class="d">review recommended</div></div>
         <div class="kpi"><div class="k">Info</div><div class="v">$(Esc $secCfg.summary.info_count)</div><div class="d">informational</div></div>
         <div class="kpi"><div class="k">Unavailable</div><div class="v">$(Esc $secCfg.summary.unavailable_count)</div><div class="d">admin / unsupported</div></div>
       </section>
-      <h2>Windows Security Configuration ($(Esc $secCfg.summary.total_checks) checks)</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:10px;">
         <table class="mini">
           <thead><tr><th>Check</th><th>Status</th><th>Value</th><th>Detail</th></tr></thead>
           <tbody>$scRows</tbody>
         </table>
       </div>
-      <details>
-        <summary style="cursor:pointer;padding:8px 0;font-size:0.78rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);">PowerShell Execution Policy Scopes (Informational)</summary>
-        <div class="card" style="padding:0;overflow:hidden;margin-top:6px;">
-          <table class="mini">
-            <thead><tr><th>Scope</th><th>Policy</th></tr></thead>
-            <tbody>$epRows</tbody>
-          </table>
-        </div>
+      <details class="sub-details">
+        <summary><span class="chev">&#9656;</span> PowerShell Execution Policy Scopes (Informational)</summary>
+        <table class="mini">
+          <thead><tr><th>Scope</th><th>Policy</th></tr></thead>
+          <tbody>$epRows</tbody>
+        </table>
       </details>
+    </section>
 "@
 }
 
@@ -970,14 +999,20 @@ if ($persistData) {
     } else { '<tr><td colspan="4" class="muted">None observed.</td></tr>' }
 
     $wl = $persistData.winlogon
-    $wlHtml = if ($wl -and @($wl.anomalies).Count -gt 0) {
-        (@($wl.anomalies) | ForEach-Object { "<li class=`"warn`">$(Esc $_)</li>" }) -join "`n"
+    $wlBlock = if ($wl -and @($wl.anomalies).Count -gt 0) {
+        $wlItems = (@($wl.anomalies) | ForEach-Object { "<li>$(Esc $_)</li>" }) -join "`n"
+        "<div class=`"inline-alert inline-alert-warn`"><strong>Winlogon Anomalies ($(Esc $persistData.summary.winlogon_anomalies))</strong><ul class=`"clean`" style=`"margin-top:4px;`">$wlItems</ul></div>"
     } else {
-        "<li class=`"ok`">Shell=$(Esc $wl.shell) | Userinit=$(Esc $wl.userinit) (defaults intact)</li>"
+        "<div class=`"inline-meta`">Winlogon: Shell=<code>$(Esc $wl.shell)</code> &bull; Userinit=<code>$(Esc $wl.userinit)</code> <span class=`"ok`">(defaults intact)</span></div>"
     }
 
     $persistSection = @"
-      <section class="kpis" style="grid-template-columns:repeat(5,minmax(0,1fr));">
+    <section class="section-block">
+      <div class="section-head">
+        <h3 class="section-title">Persistence &amp; Startup</h3>
+        <span class="section-meta">$($psAll.Count) total entries</span>
+      </div>
+      <section class="kpis kpis-5">
         <div class="kpi"><div class="k">Flagged</div><div class="v $(if([int]$persistData.summary.flagged_count -gt 0){'warn'}else{'ok'})">$(Esc $persistData.summary.flagged_count)</div><div class="d">review recommended</div></div>
         <div class="kpi"><div class="k">Run / Startup</div><div class="v">$([int]$persistData.summary.run_entries_count + [int]$persistData.summary.startup_files_count)</div><div class="d">$(Esc $persistData.summary.run_entries_count) Run, $(Esc $persistData.summary.startup_files_count) folder</div></div>
         <div class="kpi"><div class="k">Tasks / Services</div><div class="v">$([int]$persistData.summary.scheduled_tasks + [int]$persistData.summary.auto_services)</div><div class="d">$(Esc $persistData.summary.scheduled_tasks) tasks, $(Esc $persistData.summary.auto_services) svcs</div></div>
@@ -985,22 +1020,21 @@ if ($persistData) {
         <div class="kpi"><div class="k">Signatures Checked</div><div class="v">$(Esc $persistData.summary.signatures_checked)</div><div class="d">Winlogon anom: $(Esc $persistData.summary.winlogon_anomalies)</div></div>
       </section>
       <h2>Flagged Persistence Items</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:10px;">
         <table class="mini">
           <thead><tr><th>Source</th><th>Name</th><th>Signature</th><th>Flags</th><th>Command / Target</th></tr></thead>
           <tbody>$psFlagRows</tbody>
         </table>
       </div>
-      <div class="card" style="margin-bottom:16px;"><div class="card-head"><h3>Winlogon Configuration</h3><span class="chip">$(Esc $persistData.summary.winlogon_anomalies) anomalies</span></div><ul class="clean">$wlHtml</ul></div>
-      <details>
-        <summary style="cursor:pointer;padding:8px 0;font-size:0.78rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);">Full Persistence Inventory ($($psAll.Count) entries, showing up to 150)</summary>
-        <div class="card" style="padding:0;overflow:hidden;margin-top:6px;">
-          <table class="mini">
-            <thead><tr><th>Source</th><th>Name</th><th>Signature</th><th>Command / Target</th></tr></thead>
-            <tbody>$psAllRows</tbody>
-          </table>
-        </div>
+      $wlBlock
+      <details class="sub-details">
+        <summary><span class="chev">&#9656;</span> Full Persistence Inventory ($($psAll.Count) entries, showing up to 150)</summary>
+        <table class="mini">
+          <thead><tr><th>Source</th><th>Name</th><th>Signature</th><th>Command / Target</th></tr></thead>
+          <tbody>$psAllRows</tbody>
+        </table>
       </details>
+    </section>
 "@
 }
 
@@ -1034,8 +1068,13 @@ if ($appHyg) {
 
     $ahNote = if ($appHyg.note) { Esc $appHyg.note } else { 'Vulnerability checks use an offline heuristic and are NOT a complete live CVE database scan.' }
     $appHygSection = @"
-      <div class="notice"><strong>Note:</strong> $ahNote</div>
-      <section class="kpis" style="grid-template-columns:repeat(5,minmax(0,1fr));">
+    <section class="section-block">
+      <div class="section-head">
+        <h3 class="section-title">Application Hygiene</h3>
+        <span class="section-meta">$(Esc $appHyg.summary.installed_count) installed</span>
+      </div>
+      <p class="section-note">$ahNote</p>
+      <section class="kpis kpis-5">
         <div class="kpi"><div class="k">Installed Apps</div><div class="v">$(Esc $appHyg.summary.installed_count)</div><div class="d">$(Esc $appHyg.outdated_status)</div></div>
         <div class="kpi"><div class="k">EOL / Known Risk</div><div class="v $(if([int]$appHyg.summary.risk_count -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.risk_count)</div><div class="d">offline heuristic</div></div>
         <div class="kpi"><div class="k">Remote Access</div><div class="v">$(Esc $appHyg.summary.remote_access)</div><div class="d">VPN / SSH / remote</div></div>
@@ -1043,37 +1082,34 @@ if ($appHyg) {
         <div class="kpi"><div class="k">Unsigned Sensitive</div><div class="v $(if([int]$appHyg.summary.unsigned_sensitive -gt 0){'warn'}else{'ok'})">$(Esc $appHyg.summary.unsigned_sensitive)</div><div class="d">$(Esc $appHyg.summary.extensions_count) browser ext(s)</div></div>
       </section>
       <h2>Flagged Applications (Known Risk / Remote Access / PUPs)</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
         <table class="mini">
           <thead><tr><th>Category</th><th>Application</th><th>Version</th><th>Reason</th></tr></thead>
           <tbody>$ahFlagRows</tbody>
         </table>
       </div>
       <h2>Unsigned Executables in Sensitive Locations</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:10px;">
         <table class="mini">
           <thead><tr><th>Location</th><th>File</th><th>Signature</th><th class="num">Size</th></tr></thead>
           <tbody>$ahUnsRows</tbody>
         </table>
       </div>
-      <details style="margin-bottom:16px;">
-        <summary style="cursor:pointer;padding:8px 0;font-size:0.78rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);">Browser Extensions ($(@($appHyg.extensions).Count))</summary>
-        <div class="card" style="padding:0;overflow:hidden;margin-top:6px;">
-          <table class="mini">
-            <thead><tr><th>Browser</th><th>Profile</th><th>Name</th><th>Version</th></tr></thead>
-            <tbody>$ahExtRows</tbody>
-          </table>
-        </div>
+      <details class="sub-details">
+        <summary><span class="chev">&#9656;</span> Browser Extensions ($(@($appHyg.extensions).Count))</summary>
+        <table class="mini">
+          <thead><tr><th>Browser</th><th>Profile</th><th>Name</th><th>Version</th></tr></thead>
+          <tbody>$ahExtRows</tbody>
+        </table>
       </details>
-      <details>
-        <summary style="cursor:pointer;padding:8px 0;font-size:0.78rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);">Installed Software Inventory ($(@($appHyg.installed_apps).Count), showing up to 150)</summary>
-        <div class="card" style="padding:0;overflow:hidden;margin-top:6px;">
-          <table class="mini">
-            <thead><tr><th>Name</th><th>Version</th><th>Publisher</th><th>Scope</th></tr></thead>
-            <tbody>$ahAppRows</tbody>
-          </table>
-        </div>
+      <details class="sub-details">
+        <summary><span class="chev">&#9656;</span> Installed Software Inventory ($(@($appHyg.installed_apps).Count), showing up to 150)</summary>
+        <table class="mini">
+          <thead><tr><th>Name</th><th>Version</th><th>Publisher</th><th>Scope</th></tr></thead>
+          <tbody>$ahAppRows</tbody>
+        </table>
       </details>
+    </section>
 "@
 }
 
@@ -1101,7 +1137,11 @@ if ($secEvt) {
     } else { '<tr><td colspan="5" class="muted">No matching events captured in window.</td></tr>' }
 
     $secEvtSection = @"
-      <div class="notice"><strong>Time Window:</strong> $(Esc $secEvt.start_time) &rarr; $(Esc $secEvt.end_time) ($(Esc $secEvt.days_back) days)</div>
+    <section class="section-block">
+      <div class="section-head">
+        <h3 class="section-title">Security Events</h3>
+        <span class="section-meta">$(Esc $secEvt.start_time) &rarr; $(Esc $secEvt.end_time) ($(Esc $secEvt.days_back)d)</span>
+      </div>
       <section class="kpis">
         <div class="kpi"><div class="k">Logs Inspected</div><div class="v">$(Esc $secEvt.summary.logs_inspected)</div><div class="d">Security / Defender / FW</div></div>
         <div class="kpi"><div class="k">Warnings</div><div class="v $(if([int]$secEvt.summary.warn_count -gt 0){'warn'}else{'ok'})">$(Esc $secEvt.summary.warn_count)</div><div class="d">review recommended</div></div>
@@ -1109,28 +1149,27 @@ if ($secEvt) {
         <div class="kpi"><div class="k">Events Captured</div><div class="v">$(Esc $secEvt.summary.events_captured)</div><div class="d">bounded sample</div></div>
       </section>
       <h2>Event Categories</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:14px;">
         <table class="mini">
           <thead><tr><th>Category</th><th>Status</th><th class="num">Count</th><th>Detail</th></tr></thead>
           <tbody>$seCatRows</tbody>
         </table>
       </div>
       <h2>Inspected Event Logs &amp; Time Ranges</h2>
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:10px;">
         <table class="mini">
           <thead><tr><th>Log</th><th>Status</th><th>Time Range</th><th class="num">Read</th><th>Note / Error</th></tr></thead>
           <tbody>$seLogRows</tbody>
         </table>
       </div>
-      <details>
-        <summary style="cursor:pointer;padding:8px 0;font-size:0.78rem;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);">Captured Events ($(@($secEvt.events).Count), up to 100)</summary>
-        <div class="card" style="padding:0;overflow:hidden;margin-top:6px;">
-          <table class="mini">
-            <thead><tr><th>Time</th><th>Log</th><th class="num">ID</th><th>Type</th><th>Detail</th></tr></thead>
-            <tbody>$seEvRows</tbody>
-          </table>
-        </div>
+      <details class="sub-details">
+        <summary><span class="chev">&#9656;</span> Captured Events ($(@($secEvt.events).Count), up to 100)</summary>
+        <table class="mini">
+          <thead><tr><th>Time</th><th>Log</th><th class="num">ID</th><th>Type</th><th>Detail</th></tr></thead>
+          <tbody>$seEvRows</tbody>
+        </table>
       </details>
+    </section>
 "@
 }
 
@@ -1193,24 +1232,24 @@ if ($historySnapshots.Count -gt 0) {
             $wheaPrev = if ($prevSnap.metrics.PSObject.Properties['whea_errors']) { $prevSnap.metrics.whea_errors } else { $null }
             $wheaCurr = if ($currSnap.metrics.PSObject.Properties['whea_errors']) { $currSnap.metrics.whea_errors } else { $null }
             $wheaWarnHtml = if ($null -ne $wheaPrev -and $null -ne $wheaCurr -and [int]$wheaCurr -gt [int]$wheaPrev) {
-                "<div class=`"notice`"><strong class=`"fail`">New WHEA hardware errors detected:</strong> $wheaPrev &rarr; $wheaCurr</div>"
+                "<div class=`"inline-alert inline-alert-fail`" style=`"margin-bottom:12px;`"><strong>New WHEA hardware errors detected:</strong> $wheaPrev &rarr; $wheaCurr</div>"
             } else { '' }
 
             [void]$cmpRowsSb.AppendLine(@"
       <h2>Startup, Service &amp; Hardware Changes <span>$(Esc $prevLbl) &rarr; $(Esc $currLbl)</span></h2>
       $wheaWarnHtml
-      <div class="grid-3" style="margin-bottom:16px;">
-        <div class="card">
+      <div class="card posture-strip" style="margin-bottom:16px;">
+        <div class="posture-col">
           <div class="card-head"><h3>Startup Items</h3><span class="chip">+$($startAdded.Count) / -$($startRemoved.Count)</span></div>
           <ul class="clean">$(& $fmtList $startAdded 'warn' '+')
 $(& $fmtList $startRemoved 'ok' '-')</ul>
         </div>
-        <div class="card">
+        <div class="posture-col">
           <div class="card-head"><h3>Auto Services</h3><span class="chip">+$($svcAdded.Count) / -$($svcRemoved.Count)</span></div>
           <ul class="clean">$(& $fmtList $svcAdded 'warn' '+')
 $(& $fmtList $svcRemoved 'ok' '-')</ul>
         </div>
-        <div class="card">
+        <div class="posture-col">
           <div class="card-head"><h3>Hardware / PnP Errors</h3><span class="chip">+$($errNew.Count) / -$($errResolved.Count)</span></div>
           <ul class="clean">$(& $fmtList $errNew 'fail' '+')
 $(& $fmtList $errResolved 'ok' '-')</ul>
@@ -1219,7 +1258,7 @@ $(& $fmtList $errResolved 'ok' '-')</ul>
 "@)
         }
     } else {
-        [void]$cmpRowsSb.AppendLine('<div class="notice"><strong>Baseline saved.</strong> Run another audit or debloat later to see side-by-side deltas here.</div>')
+        [void]$cmpRowsSb.AppendLine('<p class="section-note" style="margin-top:0;"><strong>Baseline saved.</strong> Run another audit or debloat later to see side-by-side deltas here.</p>')
     }
 
     # Recurring problems across all saved snapshots
@@ -1340,8 +1379,21 @@ $html = @"
   header { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:16px; }
   h1 { margin:0; font-size:1.35rem; font-weight:600; letter-spacing:-0.02em; }
   .sub { color:var(--muted); font-size:0.82rem; margin-top:2px; }
-  .notice { margin:14px 0; padding:9px 14px; border-radius:8px; border:1px solid var(--border); background:var(--card); font-size:0.8rem; color:var(--muted); }
-  .notice strong { color:var(--text); }
+  .section-block { margin-top:26px; padding-top:22px; border-top:1px solid var(--border); }
+  .section-block:first-child { margin-top:0; padding-top:0; border-top:none; }
+  .section-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:4px; }
+  .section-head-left { display:flex; align-items:center; gap:10px; }
+  .section-title { margin:0; font-size:0.98rem; font-weight:600; letter-spacing:-0.01em; color:var(--text); }
+  .section-meta { font-size:0.76rem; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .section-note { margin:0 0 12px; font-size:0.78rem; color:var(--muted); line-height:1.45; }
+  .inline-meta { margin-top:10px; padding:4px 2px 0; font-size:0.78rem; color:var(--muted); line-height:1.45; }
+  .inline-alert { margin-top:10px; padding:9px 13px; border-radius:0 8px 8px 0; border-left:3px solid var(--muted); background:rgba(148,163,184,0.06); font-size:0.8rem; color:var(--text); }
+  .inline-alert-warn { border-left-color:var(--warn); background:rgba(245,158,11,0.07); }
+  .inline-alert-fail { border-left-color:var(--fail); background:rgba(239,68,68,0.08); }
+  .notes-inline { margin-top:20px; padding-top:12px; border-top:1px solid var(--border); }
+  .notes-inline-title { font-size:0.72rem; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin-bottom:6px; }
+  .notes-inline ul { margin:0; padding-left:18px; font-size:0.82rem; color:var(--muted); }
+  .notes-inline li { margin:4px 0; }
   .tabs { display:flex; flex-wrap:wrap; }
   .tab-radio { display:none; }
   .tab-lbl { padding:8px 14px; font-size:0.82rem; font-weight:500; color:var(--muted); cursor:pointer; border-bottom:2px solid transparent; margin-right:4px; user-select:none; }
@@ -1367,11 +1419,12 @@ $html = @"
   .ov-list { margin:0; padding:0; list-style:none; }
   .ov-list li { display:flex; gap:10px; align-items:flex-start; padding:9px 0; border-bottom:1px solid var(--border); font-size:0.84rem; }
   .ov-list li:last-child { border-bottom:none; padding-bottom:0; }
-  h2 { margin:24px 0 10px; font-size:0.74rem; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  h2 { margin:18px 0 8px; font-size:0.74rem; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); display:flex; justify-content:space-between; align-items:center; gap:12px; }
   h2 span { color:var(--muted); font-size:0.75rem; text-transform:none; letter-spacing:0; font-weight:400; }
   .banner { margin:18px 0 0; padding:11px 16px; border-radius:10px; border:1px solid var(--border); background:var(--card); font-size:0.86rem; color:var(--muted); }
   .banner strong { color:var(--text); }
   .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:14px; align-items:stretch; margin-bottom:14px; }
+  .kpis-5 { grid-template-columns:repeat(5,minmax(0,1fr)); }
   .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px 18px; }
   .kpi .k { color:var(--muted); font-size:0.74rem; font-weight:500; }
   .kpi .v { font-size:1.45rem; font-weight:600; letter-spacing:-0.02em; margin:6px 0 2px; font-variant-numeric:tabular-nums; color:var(--text); }
@@ -1396,7 +1449,19 @@ $html = @"
   .h-bar-val { text-align:right; font-weight:600; font-variant-numeric:tabular-nums; }
   .stack { display:flex; flex-direction:column; gap:14px; }
   .metrics-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:12px 20px; padding-top:12px; border-top:1px solid var(--border); }
+  .metrics-3 { grid-template-columns:repeat(3,minmax(0,1fr)); }
   .metrics-6 { grid-template-columns:repeat(6,minmax(0,1fr)); }
+  .mini-rows { display:flex; flex-direction:column; gap:2px; }
+  .mini-rows .mr { display:flex; justify-content:space-between; align-items:baseline; gap:12px; padding:6px 0; border-bottom:1px solid var(--border); }
+  .mini-rows .mr:last-child { border-bottom:none; padding-bottom:0; }
+  .mini-rows .mr span { display:inline; }
+  .mini-rows .mr strong { display:inline; margin-top:0; text-align:right; }
+  .posture-strip { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); padding:0; overflow:hidden; }
+  .posture-col { padding:14px 18px; border-right:1px solid var(--border); }
+  .posture-col:last-child { border-right:none; }
+  .posture-col .card-head { margin-bottom:8px; }
+  .posture-col ul.clean { font-size:0.82rem; }
+  .posture-col ul.clean li { margin:4px 0; }
   .mr span { display:block; font-size:0.72rem; color:var(--muted); }
   .mr strong { display:block; margin-top:2px; font-size:0.95rem; font-weight:600; font-variant-numeric:tabular-nums; word-break:break-word; }
   .mr strong.warn { color:var(--warn); }
@@ -1484,7 +1549,10 @@ $html = @"
   .dot-pend { background:var(--accent); }
   footer { margin-top:42px; padding-top:16px; border-top:1px solid var(--border); color:var(--muted); font-size:0.78rem; display:flex; justify-content:space-between; }
   @media (max-width: 820px) {
-    .kpis, .grid-2, .grid-3, .cols, .finding-meta, .metrics-6 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .kpis, .kpis-5, .grid-2, .grid-3, .cols, .finding-meta, .metrics-6, .metrics-3 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .posture-strip { grid-template-columns:1fr; }
+    .posture-col { border-right:none; border-bottom:1px solid var(--border); }
+    .posture-col:last-child { border-bottom:none; }
     header { flex-direction:column; }
   }
 </style>
@@ -1596,10 +1664,10 @@ $kpisHtml
       </div>
 
       <h2>Posture Summary</h2>
-      <div class="grid-3">
-        <div class="card"><div class="card-head"><h3>Hardware Bottlenecks</h3><span class="chip">$(@($ap.bottlenecks).Count)</span></div><ul class="clean">$(if(@($ap.bottlenecks).Count -gt 0){(@($ap.bottlenecks)|ForEach-Object{"<li>$(Esc $_)</li>"})-join"`n"}else{'<li class="muted">None detected</li>'})</ul></div>
-        <div class="card"><div class="card-head"><h3>Warnings</h3><span class="chip">$(@($ap.warnings).Count)</span></div><ul class="clean">$(if(@($ap.warnings).Count -gt 0){(@($ap.warnings)|ForEach-Object{"<li>$(Esc $_)</li>"})-join"`n"}else{'<li class="muted">None</li>'})</ul></div>
-        <div class="card"><div class="card-head"><h3>Unavailable Metrics</h3><span class="chip">$(@($ap.unavailable_metrics).Count)</span></div><ul class="clean">$(if($ap.unavailable_metrics -and @($ap.unavailable_metrics).Count -gt 0){(@($ap.unavailable_metrics)|ForEach-Object{"<li>$(Esc $_)</li>"})-join"`n"}else{'<li class="muted">None</li>'})</ul></div>
+      <div class="card posture-strip">
+        <div class="posture-col"><div class="card-head"><h3>Hardware Bottlenecks</h3><span class="chip">$(@($ap.bottlenecks).Count)</span></div><ul class="clean">$(if(@($ap.bottlenecks).Count -gt 0){(@($ap.bottlenecks)|ForEach-Object{"<li>$(Esc $_)</li>"})-join"`n"}else{'<li class="muted">None detected</li>'})</ul></div>
+        <div class="posture-col"><div class="card-head"><h3>Warnings</h3><span class="chip">$(@($ap.warnings).Count)</span></div><ul class="clean">$(if(@($ap.warnings).Count -gt 0){(@($ap.warnings)|ForEach-Object{"<li>$(Esc $_)</li>"})-join"`n"}else{'<li class="muted">None</li>'})</ul></div>
+        <div class="posture-col"><div class="card-head"><h3>Unavailable Metrics</h3><span class="chip">$(@($ap.unavailable_metrics).Count)</span></div><ul class="clean">$(if($ap.unavailable_metrics -and @($ap.unavailable_metrics).Count -gt 0){(@($ap.unavailable_metrics)|ForEach-Object{"<li>$(Esc $_)</li>"})-join"`n"}else{'<li class="muted">None</li>'})</ul></div>
       </div>$ovDebloatExtra
     </div>
 

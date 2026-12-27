@@ -1,11 +1,11 @@
 # Optional Separate Workflow: Browser Migration & Cleanup
 
-This workflow is **strictly opt-in** and never runs as part of standard cleanup tiers. Load this reference only when the user explicitly asks to compare, install, or migrate browsers using [migrate-browser.ps1](../scripts/migrate-browser.ps1).
+This workflow is **strictly opt-in** and never runs as part of standard cleanup tiers. Load this reference only when the user explicitly asks to compare, install, or migrate browsers using [migrate-browser.ps1](../scripts/cleanup/migrate-browser.ps1).
 
 ## 1. Inspect & Compare (Read-Only)
 
 ```powershell
-.\scripts\migrate-browser.ps1 -Action Info
+.\scripts\cleanup\migrate-browser.ps1 -Action Info
 ```
 
 Compares:
@@ -18,7 +18,7 @@ Do not present any option as universally best.
 ## 2. Install Chosen Browser via `winget`
 
 ```powershell
-.\scripts\migrate-browser.ps1 -Action Install -TargetBrowser Brave -ApplyBravePolicies
+.\scripts\cleanup\migrate-browser.ps1 -Action Install -TargetBrowser Brave -ApplyBravePolicies
 ```
 
 Installs silently with `--accept-package-agreements --accept-source-agreements` and verifies the executable exists before proceeding.
@@ -36,7 +36,7 @@ Reads them back and notes to confirm recognition in `brave://policy`.
 ## 3. Guided Data Migration (No Credential Decryption)
 
 ```powershell
-.\scripts\migrate-browser.ps1 -Action Migrate -OldBrowser Chrome -NewBrowser Brave
+.\scripts\cleanup\migrate-browser.ps1 -Action Migrate -OldBrowser Chrome -NewBrowser Brave
 ```
 
 Runs `backup-browsers.ps1` (without `-IncludeCredentials`) to export `bookmarks_import.html`, then prints manual steps to export passwords as CSV via the old browser's native UI, import passwords and bookmarks into the new browser, verify them, and **immediately delete the plaintext CSV**.
@@ -48,7 +48,7 @@ Runs `backup-browsers.ps1` (without `-IncludeCredentials`) to export `bookmarks_
 ## 4. Remove Old Browser (Separate Explicit Confirmation Required)
 
 ```powershell
-.\scripts\migrate-browser.ps1 -Action RemoveOld -OldBrowser Chrome -ConfirmMigrationComplete -DryRun
+.\scripts\cleanup\migrate-browser.ps1 -Action RemoveOld -OldBrowser Chrome -ConfirmMigrationComplete -DryRun
 ```
 
 Requires `-ConfirmMigrationComplete`. Stops browser processes, runs the native uninstaller with bounded `WaitForExit` timeout (handles Chrome exit code `19`), removes browser-specific `Run` keys and scheduled tasks (including Opera GX Browser Assistant/update tasks), optionally removes verified leftover install directories with `-RemoveLeftovers` (never touches user profile data), and independently verifies removal from Uninstall keys.

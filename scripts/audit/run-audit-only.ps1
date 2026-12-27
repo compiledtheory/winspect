@@ -33,7 +33,7 @@ param(
 )
 
 if (-not $RunsDir) {
-    $RunsDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'runs'
+    $RunsDir = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'runs'
 }
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -55,7 +55,7 @@ function Resolve-FsPath([string]$Path) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
-. (Join-Path (Join-Path $PSScriptRoot 'lib') 'common.ps1')
+. (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'lib') 'common.ps1')
 
 Write-Output '========================================================================'
 Write-Output 'MODE: AUDIT-ONLY (READ-ONLY BY CONSTRUCTION - NO SYSTEM CHANGES ALLOWED)'
@@ -456,7 +456,7 @@ try {
     }
     Write-AtomicJson -Path $payloadPath -InputObject $payload -Depth 7 | Out-Null
 
-    $historyScript = Join-Path $PSScriptRoot 'manage-history.ps1'
+    $historyScript = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'report') 'manage-history.ps1'
     $historyPath = Join-Path $RunsDir "history_${safeTarget}.json"
     $uuidVal = if ($cs) { $cs.UUID } else { $null }
     if (Test-Path -LiteralPath $historyScript) {
@@ -472,7 +472,7 @@ try {
     if ($uuidVal) { $genArgs['MachineUuid'] = $uuidVal }
     if (Test-Path -LiteralPath $historyPath) { $genArgs['HistoryPath'] = $historyPath }
     if ($OutPath) { $genArgs['OutPath'] = $OutPath }
-    $genOut = & (Join-Path $PSScriptRoot 'generate-report.ps1') @genArgs
+    $genOut = & (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'report') 'generate-report.ps1') @genArgs
     Write-Output $genOut
     $reportLine = @($genOut | Where-Object { $_ -match '^REPORT_GENERATED:' }) | Select-Object -First 1
     if ($reportLine -and (Test-Path -LiteralPath $historyScript)) {

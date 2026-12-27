@@ -1,5 +1,5 @@
 # Report default path collision safety tests
-$reportPath = Join-Path $ScriptsDir 'generate-report.ps1'
+$reportPath = Join-Path (Join-Path $ScriptsDir 'report') 'generate-report.ps1'
 Import-ScriptFunctions -Path $reportPath -Names @('Get-UniqueReportPath')
 
 $repDir = Join-Path $TmpRoot 'winspect-reports'

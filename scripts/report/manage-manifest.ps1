@@ -32,7 +32,7 @@ param(
     [string]$Hostname,
     [string]$MachineUuid,
     [string]$UserSid,
-    [string]$RunsDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'runs'),
+    [string]$RunsDir = (Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'runs'),
     [string]$ManifestPath,
     [string]$Step,
     [ValidateSet('pending','in_progress','done','failed','skipped','interrupted')]
